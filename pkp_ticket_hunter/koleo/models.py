@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from typing import Any
 
 
@@ -12,6 +12,23 @@ class SeatState(StrEnum):
     FREE = "FREE"
     RESERVED = "RESERVED"
     BLOCKED = "BLOCKED"
+
+
+class SeatPlacement(IntEnum):
+    WINDOW = 1
+    AISLE = 2
+    MIDDLE = 7
+
+    @property
+    def label(self) -> str:
+        return {SeatPlacement.WINDOW: "okno", SeatPlacement.AISLE: "korytarz", SeatPlacement.MIDDLE: "środek"}[self]
+
+    @classmethod
+    def from_api(cls, placement_id: int | None) -> SeatPlacement | None:
+        try:
+            return cls(placement_id) if placement_id is not None else None
+        except ValueError:  # placement types we do not know yet are simply not shown
+            return None
 
 
 @dataclass(frozen=True)
@@ -89,11 +106,17 @@ class Seat:
     seat_nr: str
     state: SeatState
     special_compartment_type_id: int | None
+    placement: SeatPlacement | None = None
 
     @property
     def group_key(self) -> tuple[str, str]:
         """Seats sharing all digits but the last sit in the same compartment or row on PKP Intercity."""
         return self.carriage_nr, self.seat_nr[:-1]
+
+    @property
+    def label(self) -> str:
+        """'73 (środek)' - the seat number with its placement when Koleo reports one."""
+        return f"{self.seat_nr} ({self.placement.label})" if self.placement else self.seat_nr
 
 
 @dataclass(frozen=True)
@@ -115,6 +138,7 @@ class SeatMap:
                 seat_nr=str(seat["seat_nr"]),
                 state=SeatState(seat["state"]),
                 special_compartment_type_id=seat.get("special_compartment_type_id") or None,
+                placement=SeatPlacement.from_api(seat.get("placement_id")),
             )
             for seat in payload.get("seats", [])
         )

@@ -46,5 +46,18 @@ def test_seat_map_skips_taken_and_special_seats_but_keeps_quiet_zone():
     assert [s.seat_nr for s in seat_map.free_seats(include_special=True)] == ["11", "14", "15"]
 
 
+def test_describe_seats_shows_placement():
+    seat_map = SeatMap.from_api(
+        {
+            "seats": [
+                {"carriage_nr": "15", "seat_nr": "77", "state": "FREE", "placement_id": 7},
+                {"carriage_nr": "15", "seat_nr": "73", "state": "FREE", "placement_id": 1},
+                {"carriage_nr": "15", "seat_nr": "75", "state": "FREE", "placement_id": 99},
+            ]
+        }
+    )
+    assert describe_seats(seat_map.free_seats()) == "wagon 15: 73 (okno), 75, 77 (środek)"
+
+
 def test_describe_seats_groups_by_carriage():
     assert describe_seats([seat("9", "12"), seat("8", "46"), seat("8", "45")]) == "wagon 8: 45, 46; wagon 9: 12"

@@ -53,8 +53,8 @@ def pick_seats(free_seats: list[Seat], passengers: int, preference: SeatingPrefe
 
 
 def describe_seats(seats: Iterable[Seat]) -> str:
-    """'wagon 8: 45, 46; wagon 9: 12'"""
+    """'wagon 8: 45 (okno), 46 (korytarz); wagon 9: 12'"""
     by_carriage: dict[str, list[str]] = defaultdict(list)
     for seat in sorted(seats, key=_seat_sort_key):
-        by_carriage[seat.carriage_nr].append(seat.seat_nr)
+        by_carriage[seat.carriage_nr].append(seat.label)
     return "; ".join(f"wagon {carriage}: {', '.join(numbers)}" for carriage, numbers in by_carriage.items())
