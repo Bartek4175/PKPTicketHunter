@@ -1,0 +1,114 @@
+"""User facing Telegram messages (Polish, HTML parse mode)."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import date, datetime
+from html import escape
+from typing import TYPE_CHECKING
+
+from pkp_ticket_hunter.availability import SeatOffer, describe_seats
+from pkp_ticket_hunter.koleo.brands import brand_label
+from pkp_ticket_hunter.koleo.models import Connection, TrainLeg
+from pkp_ticket_hunter.watches import SeatingPreference, Watch
+
+if TYPE_CHECKING:
+    from pkp_ticket_hunter.hunter import ConnectionStatus
+
+WEEKDAYS = ("pn", "wt", "śr", "czw", "pt", "sob", "nd")
+SEATING_LABELS = {
+    SeatingPreference.TOGETHER: "obok siebie",
+    SeatingPreference.SAME_CARRIAGE: "w jednym wagonie",
+    SeatingPreference.ANY: "mogą być osobno",
+}
+
+
+def format_date(value: date) -> str:
+    return f"{WEEKDAYS[value.weekday()]} {value:%d.%m}"
+
+
+def format_duration(minutes: int) -> str:
+    hours, rest = divmod(minutes, 60)
+    return f"{hours}h {rest:02d}m" if hours else f"{rest}m"
+
+
+def format_changes(changes: int) -> str:
+    if changes == 0:
+        return "bezpośredni"
+    return "1 przesiadka" if changes == 1 else f"{changes} przesiadki"
+
+
+def leg_name(leg: TrainLeg) -> str:
+    label = brand_label(leg.brand_id)
+    return escape(f"{label} {leg.full_name}" if label else leg.full_name)
+
+
+def koleo_search_url(watch: Watch, departure: datetime) -> str:
+    return (
+        f"https://koleo.pl/rozklad-pkp/{watch.origin.slug}/{watch.destination.slug}/{departure:%d-%m-%Y_%H:%M}/all/all"
+    )
+
+
+def describe_watch(watch: Watch) -> str:
+    lines = [
+        f"<b>{escape(watch.origin.name)} → {escape(watch.destination.name)}</b>",
+        f"📅 {format_date(watch.travel_date)}, odjazd {watch.departure_from:%H:%M}-{watch.departure_to:%H:%M}",
+    ]
+    filters = []
+    if watch.max_travel_minutes:
+        filters.append(f"max {format_duration(watch.max_travel_minutes)} jazdy")
+    if watch.max_changes is not None:
+        filters.append("tylko bezpośrednie" if watch.max_changes == 0 else f"max {watch.max_changes} przesiadki")
+    filters.append(f"klasa {watch.travel_class}" if watch.travel_class else "dowolna klasa")
+    lines.append("⚙️ " + ", ".join(filters))
+    people = f"👥 {watch.passengers} os."
+    if watch.passengers > 1:
+        people += f", {SEATING_LABELS[watch.seating]}"
+    lines.append(people)
+    if watch.train_numbers:
+        trains = ", ".join("+".join(map(str, numbers)) for numbers in watch.train_numbers)
+        lines.append(f"🚆 tylko pociągi: {trains}")
+    return "\n".join(lines)
+
+
+def connection_line(connection: Connection) -> str:
+    trains = " + ".join(leg_name(leg) for leg in connection.legs)
+    return (
+        f"<b>{connection.departure:%H:%M} → {connection.arrival:%H:%M}</b> "
+        f"({format_duration(connection.travel_minutes)}, {format_changes(connection.changes)})\n   {trains}"
+    )
+
+
+def offer_line(offer: SeatOffer) -> str:
+    if not offer.needs_reservation:
+        return f"   • {offer.train_nr}: bez rezerwacji miejsc"
+    return (
+        f"   • {offer.train_nr} kl. {offer.travel_class}: {offer.free_seat_count} wolnych, "
+        f"np. {describe_seats(offer.suggested_seats)}"
+    )
+
+
+def seats_found(watch: Watch, statuses: Sequence[ConnectionStatus]) -> str:
+    parts = [f"🎉 <b>Zwolniły się miejsca!</b> (obserwacja #{watch.id})", describe_watch(watch), ""]
+    for status in statuses:
+        url = koleo_search_url(watch, status.connection.departure)
+        parts.append(connection_line(status.connection))
+        parts.extend(offer_line(offer) for offer in status.offers or ())
+        parts.append(f'   <a href="{url}">Kup w Koleo</a>\n')
+    parts.append("Kupuj szybko - ktoś inny też może polować 😉")
+    return "\n".join(parts)
+
+
+def status_report(watch: Watch, statuses: Sequence[ConnectionStatus]) -> str:
+    parts = [f"<b>Obserwacja #{watch.id}</b>", describe_watch(watch), ""]
+    if not statuses:
+        parts.append("Brak połączeń pasujących do filtrów.")
+    for status in statuses:
+        icon = "✅" if status.is_available else "❌"
+        parts.append(f"{icon} {connection_line(status.connection)}")
+        parts.extend(offer_line(offer) for offer in status.offers or ())
+    return "\n".join(parts)
+
+
+def watch_expired(watch: Watch) -> str:
+    return f"⌛ Obserwacja #{watch.id} wygasła (okno odjazdów minęło) i została usunięta.\n\n{describe_watch(watch)}"

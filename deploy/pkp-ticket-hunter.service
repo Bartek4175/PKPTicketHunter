@@ -1,0 +1,19 @@
+# systemd unit for running the bot on a VPS without Docker.
+# Install: sudo cp deploy/pkp-ticket-hunter.service /etc/systemd/system/
+#          sudo systemctl enable --now pkp-ticket-hunter
+# Adjust User and paths below to your setup.
+[Unit]
+Description=PKP Ticket Hunter Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hunter
+WorkingDirectory=/opt/PKPTicketHunter
+ExecStart=/opt/PKPTicketHunter/.venv/bin/python -m pkp_ticket_hunter
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
