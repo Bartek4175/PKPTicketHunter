@@ -14,7 +14,8 @@ POLAND_TZ = ZoneInfo("Europe/Warsaw")
 
 
 class SeatingPreference(StrEnum):
-    TOGETHER = "together"  # same compartment / row
+    TOGETHER = "together"  # neighbouring seats: side by side, or facing each other
+    SAME_COMPARTMENT = "same_compartment"  # same compartment, or the same seat bay in an open carriage
     SAME_CARRIAGE = "same_carriage"
     ANY = "any"  # seats may be scattered around the train
 

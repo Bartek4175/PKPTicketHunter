@@ -54,6 +54,7 @@ CHANGES_PRESETS = (("Tylko bezpośrednie", "0"), ("Max 1 przesiadka", "1"), ("Do
 CLASS_PRESETS = (("Klasa 2", "2"), ("Klasa 1", "1"), ("Dowolna", "any"))
 SEATING_PRESETS = (
     ("Obok siebie", SeatingPreference.TOGETHER),
+    ("W jednym przedziale / boksie", SeatingPreference.SAME_COMPARTMENT),
     ("W jednym wagonie", SeatingPreference.SAME_CARRIAGE),
     ("Mogą być osobno", SeatingPreference.ANY),
 )

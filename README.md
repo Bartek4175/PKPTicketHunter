@@ -17,10 +17,14 @@ Zamiast odświeżać Koleo co kwadrans, ustawiasz obserwację i czekasz na powia
 
 - **Kreator na przyciskach**: trasa, dzień, przedział godzin odjazdu (np. niedziela 10-22),
   maksymalny czas przejazdu, przesiadki, klasa.
-- **Kilka osób**: obok siebie (ten sam przedział/rząd), w jednym wagonie albo osobno.
+- **Kilka osób**: obok siebie, w jednym przedziale / boksie, w jednym wagonie albo osobno.
+  "Obok siebie" liczone jest z prawdziwego planu wagonu z Koleo: sąsiednie miejsca na tej samej
+  kanapie, ewentualnie naprzeciwko siebie. Nigdy po dwóch stronach przejścia.
 - **Konkretne pociągi albo wszystkie pasujące**: po filtrach bot pokazuje listę
   połączeń do zaznaczenia.
 - Sprawdza **rzeczywistą mapę miejsc** (wolne / zajęte / zablokowane), a nie tylko rozkład.
+  Pomija miejsca specjalne (np. dla osób na wózku), dopóki przewoźnik nie zwolni ich do ogólnej puli.
+- W powiadomieniu podaje wagon i miejsca z położeniem (okno / korytarz / środek).
 - Powiadamia **tylko o zmianie**: gdy połączenie przechodzi z "brak miejsc" na "są miejsca".
 - **Częstsze sprawdzanie w gorących okresach** (48 h, 24 h i ostatnie 3 h przed odjazdem).
 - Obserwacje wygasają same po minięciu okna odjazdów.

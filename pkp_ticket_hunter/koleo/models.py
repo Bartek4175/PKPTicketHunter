@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import IntEnum, StrEnum
 from typing import Any
@@ -101,12 +101,57 @@ class Connection:
 
 
 @dataclass(frozen=True)
+class SeatPosition:
+    """Where a seat is drawn on Koleo's carriage plan (top view, arbitrary units)."""
+
+    x: int
+    y: int
+    # Vertical distance between two seats on the same bench in this carriage; a bigger gap is an aisle.
+    bench_pitch: int
+
+
+@dataclass(frozen=True)
+class CarriageLayout:
+    carriage_type_id: int
+    positions: dict[str, SeatPosition]
+
+    @classmethod
+    def from_api(cls, payload: dict[str, Any]) -> CarriageLayout:
+        # Some catalogue entries lack coordinates; those seats simply stay without a position.
+        coordinates = {
+            str(seat["nr"]): (seat["x"], seat["y"])
+            for seat in payload.get("seats", [])
+            if seat.get("x") is not None and seat.get("y") is not None
+        }
+        bench_pitch = _smallest_vertical_gap(list(coordinates.values()))
+        return cls(
+            carriage_type_id=payload["id"],
+            positions={nr: SeatPosition(x, y, bench_pitch) for nr, (x, y) in coordinates.items()},
+        )
+
+
+# Seats whose x differs by at most this much are drawn in the same column.
+SAME_LINE_TOLERANCE = 10
+
+
+def _smallest_vertical_gap(coordinates: list[tuple[int, int]]) -> int:
+    gaps = [
+        abs(y1 - y2)
+        for index, (x1, y1) in enumerate(coordinates)
+        for x2, y2 in coordinates[index + 1 :]
+        if abs(x1 - x2) <= SAME_LINE_TOLERANCE and y1 != y2
+    ]
+    return min(gaps, default=0)
+
+
+@dataclass(frozen=True)
 class Seat:
     carriage_nr: str
     seat_nr: str
     state: SeatState
     special_compartment_type_id: int | None
     placement: SeatPlacement | None = None
+    position: SeatPosition | None = None  # None when the carriage plan is unknown
 
     @property
     def group_key(self) -> tuple[str, str]:
@@ -143,6 +188,16 @@ class SeatMap:
             for seat in payload.get("seats", [])
         )
         return cls(seats=seats, bookable_special_type_ids=bookable_special_ids)
+
+    def with_layouts(self, layouts_by_carriage: dict[str, CarriageLayout]) -> SeatMap:
+        """Attach plan positions to the seats of carriages whose layout is known."""
+
+        def locate(seat: Seat) -> Seat:
+            layout = layouts_by_carriage.get(seat.carriage_nr)
+            position = layout.positions.get(seat.seat_nr) if layout else None
+            return replace(seat, position=position) if position else seat
+
+        return replace(self, seats=tuple(locate(seat) for seat in self.seats))
 
     def free_seats(self, include_special: bool = False) -> list[Seat]:
         return [

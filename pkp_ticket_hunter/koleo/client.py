@@ -17,14 +17,15 @@ from typing import Any
 import httpx
 
 from pkp_ticket_hunter import __version__
-from pkp_ticket_hunter.koleo.models import Connection, SeatMap, Station
+from pkp_ticket_hunter.koleo.models import CarriageLayout, Connection, SeatMap, Station
 
 logger = logging.getLogger(__name__)
 
 API_BASE_URL = "https://api.koleo.pl/v2/main"
 # Public OAuth client id of the Koleo web app.
 WEB_CLIENT_ID = "83a8978d16b584621b9f9b2f7662a441f51ac39133d4441f34f08d0c79ad5042"
-STATIONS_CACHE_MAX_AGE_SECONDS = 7 * 24 * 3600
+REFERENCE_DATA_MAX_AGE_SECONDS = 7 * 24 * 3600
+COMPOSITION_CACHE_MAX_AGE_SECONDS = 6 * 3600
 # Pause between consecutive API calls so we never hammer Koleo.
 REQUEST_SPACING_SECONDS = 0.4
 
@@ -43,6 +44,10 @@ class KoleoClient:
         self._password = password
         self._token_path = data_dir / "koleo_token.json"
         self._stations_path = data_dir / "stations.json"
+        self._carriage_types_path = data_dir / "carriage_types.json"
+        self._carriage_layouts: dict[int, CarriageLayout] | None = None
+        # (connection id, train nr, place type) -> (fetched at, {carriage nr: carriage type id})
+        self._composition_cache: dict[tuple[int, int, int], tuple[float, dict[str, int]]] = {}
         self._http = httpx.AsyncClient(
             base_url=API_BASE_URL,
             timeout=httpx.Timeout(20.0),
@@ -63,10 +68,7 @@ class KoleoClient:
     # ------------------------------------------------------------------ public API
 
     async def get_stations(self) -> list[Station]:
-        payload = self._read_stations_cache()
-        if payload is None:
-            payload = await self._request("GET", "/stations")
-            self._stations_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        payload = await self._get_cached_json(self._stations_path, "/stations")
         return [
             Station.from_api(item)
             for item in payload
@@ -88,12 +90,20 @@ class KoleoClient:
         return [Connection.from_api(item) for item in payload.get("connections", [])]
 
     async def get_seat_map(self, connection_id: int, train_nr: int, place_type_id: int) -> SeatMap:
+        """Seat states of one train in one class, with plan positions where the carriage layout is known."""
         payload = await self._request(
             "GET",
             f"/seats_availability/{connection_id}/{train_nr}/{place_type_id}",
             authenticated=True,
         )
-        return SeatMap.from_api(payload)
+        seat_map = SeatMap.from_api(payload)
+        try:
+            layouts = await self._get_layouts_by_carriage(connection_id, train_nr, place_type_id)
+        except KoleoError as error:
+            # Positions only refine the "side by side" check, so a missing plan is not fatal.
+            logger.debug("No carriage plan for train %s: %s", train_nr, error)
+            return seat_map
+        return seat_map.with_layouts(layouts)
 
     async def verify_login(self) -> None:
         """Log in eagerly so that wrong credentials are reported at startup."""
@@ -101,12 +111,47 @@ class KoleoClient:
 
     # ------------------------------------------------------------------ internals
 
-    def _read_stations_cache(self) -> list[dict[str, Any]] | None:
-        if not self._stations_path.exists():
-            return None
-        if time.time() - self._stations_path.stat().st_mtime > STATIONS_CACHE_MAX_AGE_SECONDS:
-            return None
-        return json.loads(self._stations_path.read_text(encoding="utf-8"))
+    async def _get_layouts_by_carriage(
+        self, connection_id: int, train_nr: int, place_type_id: int
+    ) -> dict[str, CarriageLayout]:
+        """carriage number -> layout. The train composition is fetched once per connection and class."""
+        cache_key = (connection_id, train_nr, place_type_id)
+        now = time.monotonic()
+        cached = self._composition_cache.get(cache_key)
+        if cached is None or now - cached[0] > COMPOSITION_CACHE_MAX_AGE_SECONDS:
+            self._composition_cache = {
+                key: entry
+                for key, entry in self._composition_cache.items()
+                if now - entry[0] <= COMPOSITION_CACHE_MAX_AGE_SECONDS
+            }
+            payload = await self._request(
+                "GET", f"/train_composition/{connection_id}/{train_nr}/{place_type_id}", authenticated=True
+            )
+            type_by_carriage = {
+                str(carriage["number"]): carriage["carriage_type_id"]
+                for carriage in payload.get("carriages", [])
+                if carriage.get("number")
+            }
+            cached = (now, type_by_carriage)
+            self._composition_cache[cache_key] = cached
+
+        if self._carriage_layouts is None:
+            payload = await self._get_cached_json(self._carriage_types_path, "/carriage_types")
+            self._carriage_layouts = {item["id"]: CarriageLayout.from_api(item) for item in payload}
+
+        return {
+            carriage_nr: self._carriage_layouts[type_id]
+            for carriage_nr, type_id in cached[1].items()
+            if type_id in self._carriage_layouts
+        }
+
+    async def _get_cached_json(self, path: Path, endpoint: str) -> Any:
+        """Rarely changing reference data (stations, carriage plans) is cached on disk for a week."""
+        if path.exists() and time.time() - path.stat().st_mtime < REFERENCE_DATA_MAX_AGE_SECONDS:
+            return json.loads(path.read_text(encoding="utf-8"))
+        payload = await self._request("GET", endpoint)
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return payload
 
     async def _get_access_token(self, force_login: bool = False) -> str:
         if not force_login and self._access_token and time.time() < self._access_token_expires_at:

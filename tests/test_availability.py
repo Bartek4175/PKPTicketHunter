@@ -1,5 +1,5 @@
-from pkp_ticket_hunter.availability import describe_seats, pick_seats
-from pkp_ticket_hunter.koleo.models import Seat, SeatMap, SeatState
+from pkp_ticket_hunter.availability import are_facing, are_side_by_side, describe_seats, pick_seats
+from pkp_ticket_hunter.koleo.models import CarriageLayout, Seat, SeatMap, SeatState
 from pkp_ticket_hunter.watches import SeatingPreference
 
 
@@ -16,12 +16,66 @@ def test_not_enough_seats_returns_none():
     assert pick_seats([seat("8", "45")], 2, SeatingPreference.ANY) is None
 
 
-def test_together_requires_same_compartment():
+def test_together_without_plan_falls_back_to_same_compartment():
     free = [seat("8", "45"), seat("8", "51"), seat("9", "12")]
     assert pick_seats(free, 2, SeatingPreference.TOGETHER) is None
 
     free.append(seat("8", "46"))
     assert pick_seats(free, 2, SeatingPreference.TOGETHER) == (seat("8", "45"), seat("8", "46"))
+
+
+# Fragments of real Koleo carriage plans: {seat nr: (x, y)}.
+OPEN_CARRIAGE_BAY_7 = {  # IC open carriage, aisle between y=50 and y=119
+    "75": (1132, 16), "77": (1132, 50), "76": (1209, 16), "74": (1209, 50),
+    "73": (1209, 119), "71": (1209, 153), "78": (1286, 119), "72": (1286, 153),
+}  # fmt: skip
+EIGHT_SEAT_COMPARTMENT_7 = {  # TLK compartment carriage, one bench of four per column
+    "75": (984, 18), "77": (984, 52), "73": (984, 86), "71": (984, 120),
+    "76": (1031, 18), "74": (1031, 52), "78": (1031, 86), "72": (1031, 120),
+}  # fmt: skip
+
+
+def plan_seats(plan: dict[str, tuple[int, int]], free_numbers: list[str]) -> list[Seat]:
+    layout = CarriageLayout.from_api(
+        {"id": 1, "seats": [{"nr": int(nr), "x": x, "y": y} for nr, (x, y) in plan.items()]}
+    )
+    seat_map = SeatMap(seats=tuple(seat("15", nr) for nr in free_numbers), bookable_special_type_ids=frozenset())
+    return list(seat_map.with_layouts({"15": layout}).seats)
+
+
+def numbers(seats) -> list[str] | None:
+    return None if seats is None else [s.seat_nr for s in seats]
+
+
+def test_aisle_separates_seats_in_open_carriage():
+    seats = plan_seats(OPEN_CARRIAGE_BAY_7, ["74", "73"])
+    assert not are_side_by_side(*seats)
+    assert pick_seats(seats, 2, SeatingPreference.TOGETHER) is None
+    assert numbers(pick_seats(seats, 2, SeatingPreference.SAME_COMPARTMENT)) == ["73", "74"]
+
+
+def test_window_and_aisle_seat_are_side_by_side():
+    seats = plan_seats(OPEN_CARRIAGE_BAY_7, ["75", "77"])
+    assert are_side_by_side(*seats)
+
+
+def test_together_prefers_bench_neighbours_over_facing_seats():
+    seats = plan_seats(EIGHT_SEAT_COMPARTMENT_7, ["75", "76", "73", "77"])
+    assert numbers(pick_seats(seats, 2, SeatingPreference.TOGETHER)) == ["73", "77"]
+
+
+def test_together_accepts_facing_seats_when_no_bench_pair():
+    seats = plan_seats(EIGHT_SEAT_COMPARTMENT_7, ["75", "76", "71"])
+    assert are_facing(seats[0], seats[1])
+    assert numbers(pick_seats(seats, 2, SeatingPreference.TOGETHER)) == ["75", "76"]
+
+
+def test_together_finds_a_chain_of_three():
+    seats = plan_seats(EIGHT_SEAT_COMPARTMENT_7, ["75", "77", "73", "72"])
+    assert numbers(pick_seats(seats, 3, SeatingPreference.TOGETHER)) == ["73", "77", "75"]
+    # 72 sits diagonally from 73 and 71 between them is taken: not "together", but the same compartment.
+    assert pick_seats(seats, 4, SeatingPreference.TOGETHER) is None
+    assert pick_seats(seats, 4, SeatingPreference.SAME_COMPARTMENT) is not None
 
 
 def test_same_carriage_allows_different_compartments():

@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 WEEKDAYS = ("pn", "wt", "śr", "czw", "pt", "sob", "nd")
 SEATING_LABELS = {
     SeatingPreference.TOGETHER: "obok siebie",
+    SeatingPreference.SAME_COMPARTMENT: "w jednym przedziale / boksie",
     SeatingPreference.SAME_CARRIAGE: "w jednym wagonie",
     SeatingPreference.ANY: "mogą być osobno",
 }
