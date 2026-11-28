@@ -6,7 +6,7 @@ from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
 
-from pkp_ticket_hunter.koleo.models import SAME_LINE_TOLERANCE, Seat
+from pkp_ticket_hunter.koleo.models import SAME_LINE_TOLERANCE, Connection, Seat
 from pkp_ticket_hunter.watches import SeatingPreference
 
 # A gap up to this many bench pitches still counts as the same bench; the aisle is roughly twice as wide.
@@ -27,6 +27,17 @@ class SeatOffer:
     @property
     def needs_reservation(self) -> bool:
         return self.travel_class is not None
+
+
+@dataclass(frozen=True)
+class ConnectionStatus:
+    connection: Connection
+    offers: tuple[SeatOffer, ...] | None  # None = not enough seats on at least one leg (or check failed)
+    check_failed: bool = False  # Koleo error while checking; availability unknown
+
+    @property
+    def is_available(self) -> bool:
+        return self.offers is not None
 
 
 def _seat_sort_key(seat: Seat) -> tuple[int, str, int, str]:

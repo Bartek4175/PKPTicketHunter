@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
 import logging
 import warnings
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta
 from enum import IntEnum, auto
+from html import escape
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -26,7 +30,7 @@ from telegram.warnings import PTBUserWarning
 from pkp_ticket_hunter import formatting
 from pkp_ticket_hunter.config import Settings
 from pkp_ticket_hunter.history import summarize
-from pkp_ticket_hunter.hunter import Hunter
+from pkp_ticket_hunter.hunter import Hunter, available_keys_after_check
 from pkp_ticket_hunter.koleo.client import KoleoClient, KoleoError
 from pkp_ticket_hunter.koleo.models import Connection, SpecialZone, Station
 from pkp_ticket_hunter.parsing import parse_hours, parse_time_window, parse_travel_date
@@ -39,7 +43,8 @@ logger = logging.getLogger(__name__)
 # Callback queries inside a per-chat conversation are intended; silence PTB's generic hint about it.
 warnings.filterwarnings("ignore", category=PTBUserWarning, message=".*per_message.*")
 
-TELEGRAM_MESSAGE_LIMIT = 4000
+# Telegram accepts up to 4096 characters per message; stay below to leave room for HTML entities.
+MESSAGE_CHUNK_SIZE = 4000
 MAX_TRAIN_BUTTONS = 24
 DATE_BUTTON_DAYS = 8
 
@@ -53,12 +58,7 @@ TIME_WINDOW_PRESETS = (
 DURATION_PRESETS = (("Bez limitu", 0), ("do 5h", 300), ("do 6h", 360), ("do 7h", 420))
 CHANGES_PRESETS = (("Tylko bezpośrednie", "0"), ("Max 1 przesiadka", "1"), ("Dowolnie", "any"))
 CLASS_PRESETS = (("Klasa 2", "2"), ("Klasa 1", "1"), ("Dowolna", "any"))
-SEATING_PRESETS = (
-    ("Obok siebie", SeatingPreference.TOGETHER),
-    ("W jednym przedziale / boksie", SeatingPreference.SAME_COMPARTMENT),
-    ("W jednym wagonie", SeatingPreference.SAME_CARRIAGE),
-    ("Mogą być osobno", SeatingPreference.ANY),
-)
+SEATING_PRESETS = tuple((label.capitalize(), preference) for preference, label in formatting.SEATING_LABELS.items())
 SPECIAL_ZONE_PRESETS = (
     ("👶 Z dzieckiem do 6 lat / w ciąży", SpecialZone.CHILD),
     ("♿ Osoba z niepełnosprawnością (nie na wózku)", SpecialZone.REDUCED_MOBILITY),
@@ -76,6 +76,7 @@ HELP_TEXT = (
     "/statystyki - kiedy zwalniają się miejsca (z historii obserwacji)\n"
     "/anuluj - przerwij kreator"
 )
+STALE_LIST_TEXT = "Ta lista jest nieaktualna - użyj najnowszej."
 
 
 class Step(IntEnum):
@@ -90,6 +91,9 @@ class Step(IntEnum):
     SPECIAL_ZONES = auto()
     TRAVEL_CLASS = auto()
     TRAINS = auto()
+
+
+StepHandler = Callable[[Update, ContextTypes.DEFAULT_TYPE], Awaitable[Any]]
 
 
 # ---------------------------------------------------------------------- helpers
@@ -109,22 +113,35 @@ def _hunter(context: ContextTypes.DEFAULT_TYPE) -> Hunter:
     return context.bot_data["hunter"]
 
 
-def _repository(context: ContextTypes.DEFAULT_TYPE) -> WatchRepository:
-    return context.bot_data["repository"]
+def _watches(context: ContextTypes.DEFAULT_TYPE) -> WatchRepository:
+    return context.bot_data["watches"]
 
 
 def _draft(context: ContextTypes.DEFAULT_TYPE) -> dict[str, Any]:
     return context.user_data.setdefault("draft", {})
 
 
-def _split_message(text: str) -> list[str]:
-    chunks, current = [], ""
+def _callback_value(update: Update) -> str:
+    """'station:123' -> '123'."""
+    return update.callback_query.data.split(":", 1)[1]
+
+
+def split_message(text: str, chunk_size: int = MESSAGE_CHUNK_SIZE) -> list[str]:
+    """Split on line boundaries into chunks Telegram accepts; a single overlong line is hard-wrapped."""
+    chunks: list[str] = []
+    current = ""
     for line in text.split("\n"):
-        if len(current) + len(line) + 1 > TELEGRAM_MESSAGE_LIMIT:
+        if len(line) > chunk_size:
+            chunks.append(current)
+            chunks.extend(line[start : start + chunk_size] for start in range(0, len(line), chunk_size))
+            current = ""
+            continue
+        if len(current) + len(line) + 1 > chunk_size:
             chunks.append(current)
             current = ""
         current += line + "\n"
-    return [*chunks, current] if current.strip() else chunks
+    chunks.append(current)
+    return [chunk.rstrip("\n") for chunk in chunks if chunk.strip()]
 
 
 async def _send(update: Update, text: str, keyboard: InlineKeyboardMarkup | None = None) -> None:
@@ -133,25 +150,40 @@ async def _send(update: Update, text: str, keyboard: InlineKeyboardMarkup | None
     )
 
 
-async def _answer_choice(update: Update, label: str) -> str | None:
-    """Acknowledge a button press: freeze the question with the chosen answer. Returns callback data."""
+async def _answer_choice(update: Update, label: str) -> None:
+    """Acknowledge a button press: freeze the question together with the chosen answer."""
     query = update.callback_query
     if query is None:
-        return None
+        return
     await query.answer()
-    await query.edit_message_text(f"{query.message.text_html}\n➡️ <b>{label}</b>", parse_mode=ParseMode.HTML)
-    return query.data
+    await query.edit_message_text(f"{query.message.text_html}\n➡️ <b>{escape(label)}</b>", parse_mode=ParseMode.HTML)
 
 
 def _label_for(presets: tuple[tuple[str, Any], ...], value: Any) -> str:
     return next((label for label, preset_value in presets if str(preset_value) == str(value)), str(value))
 
 
-# ---------------------------------------------------------------------- wizard steps
+def _ends_on_error(handler: StepHandler) -> StepHandler:
+    """Any unexpected error inside the wizard ends it cleanly instead of leaving it stuck half way."""
+
+    @functools.wraps(handler)
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Any:
+        try:
+            return await handler(update, context)
+        except Exception:
+            logger.exception("Wizard step %s failed", handler.__name__)
+            context.user_data.clear()
+            await _send(update, "⚠️ Coś poszło nie tak. Zacznij od nowa: /nowy")
+            return ConversationHandler.END
+
+    return wrapper
+
+
+# ---------------------------------------------------------------------- wizard: route and date
 
 
 async def start_wizard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Step:
-    context.user_data["draft"] = {}
+    context.user_data.clear()
     await _send(update, "🚉 <b>Skąd jedziesz?</b>\nWpisz nazwę stacji, np. <i>Kraków Główny</i> albo <i>krak gl</i>.")
     return Step.ORIGIN
 
@@ -162,15 +194,18 @@ async def _offer_stations(update: Update, context: ContextTypes.DEFAULT_TYPE, st
     if not matches:
         await _send(update, "Nie znalazłem takiej stacji 🤔 Spróbuj inaczej.")
         return step
-    context.user_data["station_choices"] = matches
-    rows = [[(station.name, f"station:{position}")] for position, station in enumerate(matches)]
+    context.user_data["station_choices"] = {station.id: station for station in matches}
+    prefix = "origin" if step is Step.ORIGIN else "destination"
+    rows = [[(station.name, f"{prefix}:{station.id}")] for station in matches]
     await _send(update, "Którą stację masz na myśli?", _keyboard(rows))
     return step
 
 
-async def _picked_station(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Station:
-    position = int(update.callback_query.data.split(":", 1)[1])
-    station: Station = context.user_data["station_choices"][position]
+async def _picked_station(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Station | None:
+    station = context.user_data.get("station_choices", {}).get(int(_callback_value(update)))
+    if station is None:
+        await update.callback_query.answer(STALE_LIST_TEXT, show_alert=True)
+        return None
     await _answer_choice(update, station.name)
     return station
 
@@ -180,7 +215,10 @@ async def origin_typed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> St
 
 
 async def origin_picked(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Step:
-    _draft(context)["origin"] = await _picked_station(update, context)
+    station = await _picked_station(update, context)
+    if station is None:
+        return Step.ORIGIN
+    _draft(context)["origin"] = station
     await _send(update, "🏁 <b>Dokąd jedziesz?</b>")
     return Step.DESTINATION
 
@@ -190,7 +228,10 @@ async def destination_typed(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 async def destination_picked(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Step:
-    _draft(context)["destination"] = await _picked_station(update, context)
+    station = await _picked_station(update, context)
+    if station is None:
+        return Step.DESTINATION
+    _draft(context)["destination"] = station
     today = datetime.now(POLAND_TZ).date()
     buttons = []
     for offset in range(DATE_BUTTON_DAYS):
@@ -207,13 +248,13 @@ async def destination_picked(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def travel_date_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Step:
     if update.callback_query:
-        travel_date = date.fromisoformat(update.callback_query.data.split(":", 1)[1])
+        travel_date = date.fromisoformat(_callback_value(update))
         await _answer_choice(update, formatting.format_date(travel_date))
     else:
         try:
             travel_date = parse_travel_date(update.message.text, datetime.now(POLAND_TZ).date())
         except ValueError as error:
-            await _send(update, f"⚠️ {error}. Wpisz np. <i>29.11</i>.")
+            await _send(update, f"⚠️ {escape(str(error))}. Wpisz np. <i>29.11</i>.")
             return Step.TRAVEL_DATE
     _draft(context)["travel_date"] = travel_date
     buttons = [(label, f"window:{value}") for label, value in TIME_WINDOW_PRESETS]
@@ -225,12 +266,15 @@ async def travel_date_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE)
     return Step.TIME_WINDOW
 
 
+# ---------------------------------------------------------------------- wizard: filters
+
+
 async def time_window_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Step:
-    raw_window = update.callback_query.data.split(":", 1)[1] if update.callback_query else update.message.text
+    raw_window = _callback_value(update) if update.callback_query else update.message.text
     try:
         departure_from, departure_to = parse_time_window(raw_window)
     except ValueError as error:
-        await _send(update, f"⚠️ {error}. Wpisz np. <i>10-22</i>.")
+        await _send(update, f"⚠️ {escape(str(error))}. Wpisz np. <i>10-22</i>.")
         return Step.TIME_WINDOW
     await _answer_choice(update, f"{departure_from:%H:%M}-{departure_to:%H:%M}")
     draft = _draft(context)
@@ -246,13 +290,13 @@ async def time_window_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def max_duration_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Step:
     if update.callback_query:
-        minutes = int(update.callback_query.data.split(":", 1)[1])
+        minutes = int(_callback_value(update))
         await _answer_choice(update, _label_for(DURATION_PRESETS, minutes))
     else:
         try:
             minutes = parse_hours(update.message.text)
-        except ValueError:
-            await _send(update, "⚠️ Wpisz liczbę godzin, np. <i>5</i> albo <i>5:30</i>.")
+        except ValueError as error:
+            await _send(update, f"⚠️ {escape(str(error))}. Wpisz np. <i>5</i> albo <i>5:30</i>.")
             return Step.MAX_DURATION
     _draft(context)["max_travel_minutes"] = minutes or None
     buttons = [(label, f"changes:{value}") for label, value in CHANGES_PRESETS]
@@ -261,7 +305,7 @@ async def max_duration_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def max_changes_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Step:
-    raw_changes = update.callback_query.data.split(":", 1)[1]
+    raw_changes = _callback_value(update)
     await _answer_choice(update, _label_for(CHANGES_PRESETS, raw_changes))
     _draft(context)["max_changes"] = None if raw_changes == "any" else int(raw_changes)
     buttons = [(str(count), f"passengers:{count}") for count in range(1, 7)]
@@ -270,19 +314,19 @@ async def max_changes_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def passengers_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Step:
-    passengers = int(update.callback_query.data.split(":", 1)[1])
+    passengers = int(_callback_value(update))
     await _answer_choice(update, str(passengers))
     _draft(context)["passengers"] = passengers
     if passengers == 1:
         _draft(context)["seating"] = SeatingPreference.ANY
         return await _ask_special_zones(update, context)
-    buttons = [(label, f"seating:{value.value}") for label, value in SEATING_PRESETS]
+    buttons = [(label, f"seating:{preference.value}") for label, preference in SEATING_PRESETS]
     await _send(update, "💺 <b>Jak usiąść?</b>", _keyboard([[button] for button in buttons]))
     return Step.SEATING
 
 
 async def seating_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Step:
-    seating = SeatingPreference(update.callback_query.data.split(":", 1)[1])
+    seating = SeatingPreference(_callback_value(update))
     await _answer_choice(update, _label_for(SEATING_PRESETS, seating))
     _draft(context)["seating"] = seating
     return await _ask_special_zones(update, context)
@@ -311,7 +355,7 @@ async def special_zone_toggled(update: Update, context: ContextTypes.DEFAULT_TYP
     query = update.callback_query
     await query.answer()
     selected: set[SpecialZone] = _draft(context)["special_zones"]
-    selected.symmetric_difference_update({SpecialZone(query.data.split(":", 1)[1])})
+    selected.symmetric_difference_update({SpecialZone(_callback_value(update))})
     await query.edit_message_reply_markup(_special_zones_keyboard(selected))
     return Step.SPECIAL_ZONES
 
@@ -319,13 +363,12 @@ async def special_zone_toggled(update: Update, context: ContextTypes.DEFAULT_TYP
 async def special_zones_confirmed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Step:
     selected: set[SpecialZone] = _draft(context)["special_zones"]
     await _answer_choice(update, ", ".join(zone.label for zone in selected) if selected else "tylko zwykłe miejsca")
-    return await _ask_travel_class(update)
-
-
-async def _ask_travel_class(update: Update) -> Step:
     buttons = [(label, f"class:{value}") for label, value in CLASS_PRESETS]
     await _send(update, "🎫 <b>Klasa?</b>", _keyboard([buttons]))
     return Step.TRAVEL_CLASS
+
+
+# ---------------------------------------------------------------------- wizard: trains and saving
 
 
 def _draft_watch(update: Update, draft: dict[str, Any], train_numbers: list[tuple[int, ...]] | None = None) -> Watch:
@@ -347,14 +390,16 @@ def _draft_watch(update: Update, draft: dict[str, Any], train_numbers: list[tupl
 
 
 async def travel_class_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Step | int:
-    raw_class = update.callback_query.data.split(":", 1)[1]
+    raw_class = _callback_value(update)
     await _answer_choice(update, _label_for(CLASS_PRESETS, raw_class))
-    draft = _draft(context)
-    draft["travel_class"] = None if raw_class == "any" else int(raw_class)
+    _draft(context)["travel_class"] = None if raw_class == "any" else int(raw_class)
+    return await _offer_trains(update, context)
 
+
+async def _offer_trains(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Step | int:
     await _send(update, "🔎 Szukam pasujących pociągów...")
     try:
-        connections = await _hunter(context).find_connections(_draft_watch(update, draft))
+        connections = await _hunter(context).find_connections(_draft_watch(update, _draft(context)))
     except KoleoError as error:
         logger.warning("Connection search failed: %s", error)
         await _send(update, "⚠️ Koleo nie odpowiada. Spróbuj ponownie za chwilę (/nowy).")
@@ -363,31 +408,33 @@ async def travel_class_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE
         await _send(update, "Brak połączeń dla tych filtrów 😕 Zacznij od nowa: /nowy")
         return ConversationHandler.END
 
-    context.user_data["train_choices"] = connections[:MAX_TRAIN_BUTTONS]
+    shown = connections[:MAX_TRAIN_BUTTONS]
+    context.user_data["train_choices"] = {_train_choice_key(connection): connection for connection in shown}
     context.user_data["selected_trains"] = set()
-    await _send(
-        update,
-        f"🚆 Znalazłem <b>{len(connections)}</b> pasujących połączeń.\n"
-        "Zaznacz konkretne pociągi albo pilnuj wszystkich:",
-        _train_keyboard(context),
-    )
+    text = f"🚆 Znalazłem <b>{len(connections)}</b> pasujących połączeń.\n"
+    if len(connections) > len(shown):
+        text += f"Na liście pierwsze {len(shown)}, ale 'Pilnuj wszystkich' obejmie każde.\n"
+    await _send(update, text + "Zaznacz konkretne pociągi albo pilnuj wszystkich:", _train_keyboard(context))
     return Step.TRAINS
 
 
+def _train_choice_key(connection: Connection) -> str:
+    return "+".join(str(number) for number in connection.train_numbers)
+
+
 def _train_button_label(connection: Connection, selected: bool) -> str:
-    trains = "+".join(str(leg.train_nr) for leg in connection.legs)
     mark = "✅ " if selected else ""
     return (
-        f"{mark}{connection.departure:%H:%M}→{connection.arrival:%H:%M} {trains} "
+        f"{mark}{connection.departure:%H:%M}→{connection.arrival:%H:%M} {_train_choice_key(connection)} "
         f"({formatting.format_duration(connection.travel_minutes)})"
     )
 
 
 def _train_keyboard(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
-    selected: set[int] = context.user_data["selected_trains"]
+    selected: set[str] = context.user_data["selected_trains"]
     rows = [
-        [(_train_button_label(connection, position in selected), f"train:{position}")]
-        for position, connection in enumerate(context.user_data["train_choices"])
+        [(_train_button_label(connection, key in selected), f"train:{key}")]
+        for key, connection in context.user_data["train_choices"].items()
     ]
     confirm_label = f"💾 Pilnuj zaznaczonych ({len(selected)})" if selected else "💾 Pilnuj wszystkich"
     rows.append([(confirm_label, "train:done")])
@@ -396,22 +443,23 @@ def _train_keyboard(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
 
 async def train_toggled(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Step:
     query = update.callback_query
+    key = _callback_value(update)
+    if key not in context.user_data.get("train_choices", {}):
+        await query.answer(STALE_LIST_TEXT, show_alert=True)
+        return Step.TRAINS
     await query.answer()
-    position = int(query.data.split(":", 1)[1])
-    selected: set[int] = context.user_data["selected_trains"]
-    selected.symmetric_difference_update({position})
+    context.user_data["selected_trains"].symmetric_difference_update({key})
     await query.edit_message_reply_markup(_train_keyboard(context))
     return Step.TRAINS
 
 
 async def trains_confirmed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    choices: list[Connection] = context.user_data["train_choices"]
-    selected = sorted(context.user_data["selected_trains"])
-    train_numbers = [choices[position].train_numbers for position in selected]
+    choices: dict[str, Connection] = context.user_data["train_choices"]
+    selected = [key for key in choices if key in context.user_data["selected_trains"]]
     await _answer_choice(update, f"{len(selected)} pociągów" if selected else "wszystkie pasujące")
 
-    repository = _repository(context)
-    watch = repository.add(_draft_watch(update, _draft(context), train_numbers))
+    train_numbers = [choices[key].train_numbers for key in selected]
+    watch = _watches(context).add(_draft_watch(update, _draft(context), train_numbers))
     context.user_data.clear()
     await _send(update, f"✅ Zapisano obserwację #{watch.id}. Sprawdzam aktualny stan miejsc...")
     await _send_status(update, context, watch, remember_state=True)
@@ -433,7 +481,7 @@ async def show_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def list_watches(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    watches = _repository(context).list_for_chat(update.effective_chat.id)
+    watches = _watches(context).list_for_chat(update.effective_chat.id)
     if not watches:
         await _send(update, "Nie masz żadnych obserwacji. Dodaj: /nowy")
         return
@@ -443,14 +491,17 @@ async def list_watches(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def show_statistics(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    history: SeatHistoryRepository = context.bot_data["history"]
-    await _send(update, formatting.release_statistics(summarize(history.list_events())))
+    seat_history: SeatHistoryRepository = context.bot_data["seat_history"]
+    await _send(update, formatting.release_statistics(summarize(seat_history.list_events())))
 
 
 def _owned_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Watch | None:
-    watch_id = int(update.callback_query.data.split(":", 1)[1])
-    watch = _repository(context).get(watch_id)
-    return watch if watch and watch.chat_id == update.effective_chat.id else None
+    """The watch a button refers to, if it belongs to this chat and the chat is still allowed."""
+    chat_id = update.effective_chat.id
+    if chat_id not in context.bot_data["allowed_chat_ids"]:
+        return None
+    watch = _watches(context).get(int(_callback_value(update)))
+    return watch if watch and watch.chat_id == chat_id else None
 
 
 async def check_watch_now(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -466,14 +517,15 @@ async def delete_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     query = update.callback_query
     await query.answer()
     watch = _owned_watch(update, context)
-    if watch is None:
+    if watch is None or watch.id is None:
         await query.edit_message_text("Ta obserwacja już nie istnieje.")
         return
-    _repository(context).delete(watch.id)
+    _watches(context).delete(watch.id)
     await query.edit_message_text(f"🗑 Usunięto obserwację #{watch.id}.")
 
 
 async def _send_status(update: Update, context: ContextTypes.DEFAULT_TYPE, watch: Watch, remember_state: bool) -> None:
+    assert watch.id is not None
     try:
         statuses = await _hunter(context).check_watch(watch)
     except KoleoError as error:
@@ -482,11 +534,13 @@ async def _send_status(update: Update, context: ContextTypes.DEFAULT_TYPE, watch
         return
     if remember_state:
         # Seats free right now are reported in this message, so don't notify about them again.
-        _repository(context).set_available_keys(
-            watch.id, {status.connection.key for status in statuses if status.is_available}
-        )
-    for chunk in _split_message(formatting.status_report(watch, statuses)):
+        _watches(context).set_available_keys(watch.id, available_keys_after_check(statuses, set()))
+    for chunk in split_message(formatting.status_report(watch, statuses)):
         await _send(update, chunk)
+
+
+async def answer_stale_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.callback_query.answer("Ten przycisk jest już nieaktualny.")
 
 
 async def reject_stranger(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -495,13 +549,19 @@ async def reject_stranger(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await _send(update, f"⛔ Ten bot jest prywatny. Twoje chat ID: <code>{chat_id}</code>")
 
 
+async def report_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.error("Unhandled error while processing an update", exc_info=context.error)
+    if isinstance(update, Update) and update.effective_chat:
+        await update.effective_chat.send_message("⚠️ Coś poszło nie tak. Spróbuj ponownie.")
+
+
 # ---------------------------------------------------------------------- application wiring
 
 
 def build_application(settings: Settings) -> Application:
     koleo = KoleoClient(settings.koleo_email, settings.koleo_password, settings.data_dir)
-    repository = WatchRepository(settings.database_path)
-    history = SeatHistoryRepository(settings.database_path)
+    watches = WatchRepository(settings.database_path)
+    seat_history = SeatHistoryRepository(settings.database_path)
 
     async def on_startup(application: Application) -> None:
         await koleo.verify_login()
@@ -509,16 +569,17 @@ def build_application(settings: Settings) -> Application:
         logger.info("Loaded %d stations", len(stations))
 
         async def notify(chat_id: int, text: str) -> None:
-            for chunk in _split_message(text):
+            for chunk in split_message(text):
                 await application.bot.send_message(
                     chat_id, chunk, parse_mode=ParseMode.HTML, disable_web_page_preview=True
                 )
 
-        hunter = Hunter(koleo, repository, history, notify, settings)
+        hunter = Hunter(koleo, watches, seat_history, notify, settings)
         application.bot_data.update(
             hunter=hunter,
-            repository=repository,
-            history=history,
+            watches=watches,
+            seat_history=seat_history,
+            allowed_chat_ids=settings.allowed_chat_ids,
             station_index=StationIndex(stations),
             hunter_task=asyncio.create_task(hunter.run_forever()),
         )
@@ -527,9 +588,11 @@ def build_application(settings: Settings) -> Application:
         hunter_task: asyncio.Task | None = application.bot_data.get("hunter_task")
         if hunter_task:
             hunter_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await hunter_task
         await koleo.close()
-        repository.close()
-        history.close()
+        watches.close()
+        seat_history.close()
 
     application = (
         ApplicationBuilder().token(settings.telegram_token).post_init(on_startup).post_shutdown(on_shutdown).build()
@@ -542,43 +605,34 @@ def _register_handlers(application: Application, allowed_chat_ids: frozenset[int
     allowed = filters.Chat(chat_id=allowed_chat_ids)
     typed_text = allowed & filters.TEXT & ~filters.COMMAND
 
-    def on_button(callback, prefix: str) -> CallbackQueryHandler:
-        return CallbackQueryHandler(callback, pattern=f"^{prefix}:")
+    def on_text(callback: StepHandler) -> MessageHandler:
+        return MessageHandler(typed_text, _ends_on_error(callback))
+
+    def on_button(callback: StepHandler, pattern: str) -> CallbackQueryHandler:
+        return CallbackQueryHandler(_ends_on_error(callback), pattern=pattern)
 
     wizard = ConversationHandler(
         entry_points=[CommandHandler("nowy", start_wizard, filters=allowed)],
         states={
-            Step.ORIGIN: [MessageHandler(typed_text, origin_typed), on_button(origin_picked, "station")],
-            Step.DESTINATION: [
-                MessageHandler(typed_text, destination_typed),
-                on_button(destination_picked, "station"),
-            ],
-            Step.TRAVEL_DATE: [
-                MessageHandler(typed_text, travel_date_chosen),
-                on_button(travel_date_chosen, "date"),
-            ],
-            Step.TIME_WINDOW: [
-                MessageHandler(typed_text, time_window_chosen),
-                on_button(time_window_chosen, "window"),
-            ],
-            Step.MAX_DURATION: [
-                MessageHandler(typed_text, max_duration_chosen),
-                on_button(max_duration_chosen, "duration"),
-            ],
-            Step.MAX_CHANGES: [on_button(max_changes_chosen, "changes")],
-            Step.PASSENGERS: [on_button(passengers_chosen, "passengers")],
-            Step.SEATING: [on_button(seating_chosen, "seating")],
+            Step.ORIGIN: [on_text(origin_typed), on_button(origin_picked, "^origin:")],
+            Step.DESTINATION: [on_text(destination_typed), on_button(destination_picked, "^destination:")],
+            Step.TRAVEL_DATE: [on_text(travel_date_chosen), on_button(travel_date_chosen, "^date:")],
+            Step.TIME_WINDOW: [on_text(time_window_chosen), on_button(time_window_chosen, "^window:")],
+            Step.MAX_DURATION: [on_text(max_duration_chosen), on_button(max_duration_chosen, "^duration:")],
+            Step.MAX_CHANGES: [on_button(max_changes_chosen, "^changes:")],
+            Step.PASSENGERS: [on_button(passengers_chosen, "^passengers:")],
+            Step.SEATING: [on_button(seating_chosen, "^seating:")],
             Step.SPECIAL_ZONES: [
-                CallbackQueryHandler(special_zones_confirmed, pattern="^zone:done$"),
-                on_button(special_zone_toggled, "zone"),
+                on_button(special_zones_confirmed, "^zone:done$"),
+                on_button(special_zone_toggled, "^zone:"),
             ],
-            Step.TRAVEL_CLASS: [on_button(travel_class_chosen, "class")],
-            Step.TRAINS: [
-                CallbackQueryHandler(trains_confirmed, pattern="^train:done$"),
-                on_button(train_toggled, "train"),
-            ],
+            Step.TRAVEL_CLASS: [on_button(travel_class_chosen, "^class:")],
+            Step.TRAINS: [on_button(trains_confirmed, "^train:done$"), on_button(train_toggled, "^train:")],
         },
-        fallbacks=[CommandHandler(["anuluj", "cancel"], cancel_wizard), CommandHandler("nowy", start_wizard)],
+        fallbacks=[
+            CommandHandler(["anuluj", "cancel"], cancel_wizard, filters=allowed),
+            CommandHandler("nowy", start_wizard, filters=allowed),
+        ],
         per_message=False,
     )
 
@@ -586,6 +640,9 @@ def _register_handlers(application: Application, allowed_chat_ids: frozenset[int
     application.add_handler(CommandHandler(["start", "pomoc", "help"], show_help, filters=allowed))
     application.add_handler(CommandHandler("lista", list_watches, filters=allowed))
     application.add_handler(CommandHandler("statystyki", show_statistics, filters=allowed))
-    application.add_handler(on_button(check_watch_now, "check"))
-    application.add_handler(on_button(delete_watch, "delete"))
+    # Checking takes several seconds; don't make other chats wait for it.
+    application.add_handler(CallbackQueryHandler(check_watch_now, pattern="^check:", block=False))
+    application.add_handler(CallbackQueryHandler(delete_watch, pattern="^delete:"))
+    application.add_handler(CallbackQueryHandler(answer_stale_button))
     application.add_handler(MessageHandler(~allowed, reject_stranger))
+    application.add_error_handler(report_error)

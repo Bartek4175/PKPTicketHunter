@@ -10,6 +10,8 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,15 @@ class KoleoError(RuntimeError):
 
 class KoleoAuthError(KoleoError):
     """Login failed (wrong credentials, account blocked, captcha...)."""
+
+
+@contextmanager
+def _unexpected_payload(endpoint: str) -> Iterator[None]:
+    """Turn parsing errors (a changed response format) into KoleoError, which callers already handle."""
+    try:
+        yield
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise KoleoError(f"Unexpected response format from {endpoint}: {error!r}") from error
 
 
 class KoleoClient:
@@ -87,7 +98,8 @@ class KoleoClient:
             "query[only_direct]": str(direct_only).lower(),
         }
         payload = await self._request("GET", "/connections", params=params)
-        return [Connection.from_api(item) for item in payload.get("connections", [])]
+        with _unexpected_payload("/connections"):
+            return [Connection.from_api(item) for item in payload.get("connections", [])]
 
     async def get_seat_map(self, connection_id: int, train_nr: int, place_type_id: int) -> SeatMap:
         """Seat states of one train in one class, with plan positions where the carriage layout is known."""
@@ -96,7 +108,8 @@ class KoleoClient:
             f"/seats_availability/{connection_id}/{train_nr}/{place_type_id}",
             authenticated=True,
         )
-        seat_map = SeatMap.from_api(payload)
+        with _unexpected_payload("/seats_availability"):
+            seat_map = SeatMap.from_api(payload)
         try:
             layouts = await self._get_layouts_by_carriage(connection_id, train_nr, place_type_id)
         except KoleoError as error:
@@ -127,17 +140,19 @@ class KoleoClient:
             payload = await self._request(
                 "GET", f"/train_composition/{connection_id}/{train_nr}/{place_type_id}", authenticated=True
             )
-            type_by_carriage = {
-                str(carriage["number"]): carriage["carriage_type_id"]
-                for carriage in payload.get("carriages", [])
-                if carriage.get("number")
-            }
+            with _unexpected_payload("/train_composition"):
+                type_by_carriage = {
+                    str(carriage["number"]): carriage["carriage_type_id"]
+                    for carriage in payload.get("carriages", [])
+                    if carriage.get("number")
+                }
             cached = (now, type_by_carriage)
             self._composition_cache[cache_key] = cached
 
         if self._carriage_layouts is None:
             payload = await self._get_cached_json(self._carriage_types_path, "/carriage_types")
-            self._carriage_layouts = {item["id"]: CarriageLayout.from_api(item) for item in payload}
+            with _unexpected_payload("/carriage_types"):
+                self._carriage_layouts = {item["id"]: CarriageLayout.from_api(item) for item in payload}
 
         return {
             carriage_nr: self._carriage_layouts[type_id]
@@ -148,7 +163,10 @@ class KoleoClient:
     async def _get_cached_json(self, path: Path, endpoint: str) -> Any:
         """Rarely changing reference data (stations, carriage plans) is cached on disk for a week."""
         if path.exists() and time.time() - path.stat().st_mtime < REFERENCE_DATA_MAX_AGE_SECONDS:
-            return json.loads(path.read_text(encoding="utf-8"))
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                logger.warning("Cache file %s is unreadable, downloading it again", path.name)
         payload = await self._request("GET", endpoint)
         path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         return payload
@@ -159,8 +177,9 @@ class KoleoClient:
         if not force_login and self._load_cached_token():
             return self._access_token  # type: ignore[return-value]
 
-        logger.info("Logging in to Koleo as %s", self._email)
-        response = await self._http.post(
+        logger.info("Logging in to Koleo")
+        response = await self._send(
+            "POST",
             "/oauth/token",
             json={
                 "username": self._email,
@@ -171,15 +190,16 @@ class KoleoClient:
         )
         if response.status_code != 200:
             raise KoleoAuthError(f"Koleo login failed (HTTP {response.status_code}): {response.text[:200]}")
-        token = response.json()
-        # Refresh one hour before the real expiry (tokens live ~14 days).
-        expires_at = token.get("created_at", time.time()) + token.get("expires_in", 3600) - 3600
-        self._access_token = token["access_token"]
+        with _unexpected_payload("/oauth/token"):
+            token = response.json()
+            # Refresh one hour before the real expiry (tokens live ~14 days).
+            expires_at = token.get("created_at", time.time()) + token.get("expires_in", 3600) - 3600
+            access_token: str = token["access_token"]
+        self._access_token = access_token
         self._access_token_expires_at = expires_at
-        self._token_path.write_text(
-            json.dumps({"access_token": self._access_token, "expires_at": expires_at}), encoding="utf-8"
-        )
-        return self._access_token
+        self._token_path.write_text(json.dumps({"access_token": access_token, "expires_at": expires_at}), "utf-8")
+        self._token_path.chmod(0o600)  # the token grants access to the Koleo account
+        return access_token
 
     def _load_cached_token(self) -> bool:
         if not self._token_path.exists():
@@ -195,19 +215,24 @@ class KoleoClient:
         return True
 
     async def _request(self, method: str, path: str, *, authenticated: bool = False, **kwargs: Any) -> Any:
-        for attempt in (1, 2):
-            headers = {}
-            if authenticated:
-                token = await self._get_access_token(force_login=attempt == 2)
-                headers["Authorization"] = f"Bearer {token}"
-            response = await self._send(method, path, headers=headers, **kwargs)
-            if response.status_code == 401 and authenticated and attempt == 1:
-                logger.info("Koleo token rejected, logging in again")
-                continue
-            if response.status_code >= 400:
-                raise KoleoError(f"{method} {path} failed with HTTP {response.status_code}: {response.text[:200]}")
+        response = await self._send_with_auth(method, path, authenticated, force_login=False, **kwargs)
+        if response.status_code == 401 and authenticated:
+            logger.info("Koleo token rejected, logging in again")
+            response = await self._send_with_auth(method, path, authenticated, force_login=True, **kwargs)
+        if response.status_code >= 400:
+            raise KoleoError(f"{method} {path} failed with HTTP {response.status_code}: {response.text[:200]}")
+        try:
             return response.json()
-        raise KoleoError(f"{method} {path} kept failing authentication")
+        except ValueError as error:  # e.g. an HTML maintenance page served with status 200
+            raise KoleoError(f"{method} {path} returned a non-JSON response") from error
+
+    async def _send_with_auth(
+        self, method: str, path: str, authenticated: bool, force_login: bool, **kwargs: Any
+    ) -> httpx.Response:
+        headers = {}
+        if authenticated:
+            headers["Authorization"] = f"Bearer {await self._get_access_token(force_login=force_login)}"
+        return await self._send(method, path, headers=headers, **kwargs)
 
     async def _send(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         async with self._request_lock:

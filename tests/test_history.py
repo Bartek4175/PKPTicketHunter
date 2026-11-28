@@ -95,3 +95,14 @@ def test_repository_round_trip(tmp_path):
     repository.delete_snapshots_departed_before(DEPARTURE + timedelta(minutes=1))
     assert repository.get_snapshot("key") == {}
     repository.close()
+
+
+def test_same_seat_change_seen_through_two_connections_is_recorded_once(tmp_path):
+    repository = SeatHistoryRepository(tmp_path / "history.sqlite3")
+    event = SeatEvent(SeatEventKind.TAKEN, 3504, DEPARTURE, "6/105", NOW)
+    repository.save_observation("connection-a", DEPARTURE, {}, [event])
+    repository.save_observation("connection-b", DEPARTURE, {}, [event])
+    later = SeatEvent(SeatEventKind.TAKEN, 3504, DEPARTURE, "6/105", NOW + timedelta(hours=1))
+    repository.save_observation("connection-a", DEPARTURE, {}, [later])
+    assert repository.list_events() == [event, later]
+    repository.close()

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 
-from pkp_ticket_hunter.koleo.models import SeatMap, SeatState
+from pkp_ticket_hunter.koleo.models import Seat, SeatMap, SeatState
 
 
 class SeatEventKind(StrEnum):
@@ -53,10 +53,17 @@ class SeatEvent:
         return (self.departure - self.observed_at).total_seconds() / 3600
 
 
+def _snapshot_entry(seat: Seat) -> tuple[str, str]:
+    return seat.state.value, seat.special_zone.value if seat.special_zone else ""
+
+
+def _is_open_to_everyone(entry: tuple[str, str]) -> bool:
+    state, zone = entry
+    return state == SeatState.FREE and not zone
+
+
 def take_snapshot(seat_map: SeatMap) -> SeatSnapshot:
-    return {
-        seat.key: (seat.state.value, seat.special_zone.value if seat.special_zone else "") for seat in seat_map.seats
-    }
+    return {seat.key: _snapshot_entry(seat) for seat in seat_map.seats}
 
 
 def _release_kind(previous: tuple[str, str]) -> SeatEventKind:
@@ -75,18 +82,16 @@ def detect_events(
     if not previous:
         return []  # first look at this train: nothing to compare with
 
-    def is_open(entry: tuple[str, str]) -> bool:
-        return entry[0] == SeatState.FREE and not entry[1]
-
     events = []
     for seat in current.seats:
         before = previous.get(seat.key)
+        open_now = _is_open_to_everyone(_snapshot_entry(seat))
         kind: SeatEventKind | None = None
         if before is None:
-            kind = SeatEventKind.CARRIAGE_ADDED if seat.is_open_to_everyone else None
-        elif seat.is_open_to_everyone and not is_open(before):
+            kind = SeatEventKind.CARRIAGE_ADDED if open_now else None
+        elif open_now and not _is_open_to_everyone(before):
             kind = _release_kind(before)
-        elif not seat.is_open_to_everyone and is_open(before):
+        elif not open_now and _is_open_to_everyone(before):
             kind = SeatEventKind.TAKEN
         if kind:
             events.append(SeatEvent(kind, train_nr, departure, seat.key, observed_at))

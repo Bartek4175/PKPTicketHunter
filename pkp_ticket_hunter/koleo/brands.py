@@ -32,7 +32,7 @@ def requires_reservation(brand_id: int) -> bool:
     return brand_id in RESERVATION_PLACE_TYPES
 
 
-def place_type_ids(brand_id: int, travel_class: int | None) -> list[tuple[int, int]]:
+def reservation_place_types(brand_id: int, travel_class: int | None) -> list[tuple[int, int]]:
     """Return (travel class, place type id) pairs to check for a brand; `None` means any class."""
     place_types = RESERVATION_PLACE_TYPES.get(brand_id, {})
     # Prefer 2nd class first: cheaper and more seats.

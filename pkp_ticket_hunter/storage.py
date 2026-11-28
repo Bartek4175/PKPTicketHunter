@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from pkp_ticket_hunter.history import SeatEvent, SeatEventKind, SeatSnapshot
@@ -71,6 +71,9 @@ class WatchRepository:
             )
 
 
+# A seat change seen again within this window (via another connection with the same train) is a duplicate.
+DUPLICATE_EVENT_WINDOW = timedelta(minutes=15)
+
 _HISTORY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS seat_snapshots (
     snapshot_key TEXT PRIMARY KEY,
@@ -86,6 +89,7 @@ CREATE TABLE IF NOT EXISTS seat_events (
     observed_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS seat_events_observed_at ON seat_events (observed_at);
+CREATE INDEX IF NOT EXISTS seat_events_seat ON seat_events (train_nr, seat_key);
 """
 
 
@@ -114,24 +118,28 @@ class SeatHistoryRepository:
                 "ON CONFLICT(snapshot_key) DO UPDATE SET seats = excluded.seats",
                 (snapshot_key, departure.isoformat(), json.dumps(snapshot)),
             )
-            self._connection.executemany(
-                "INSERT INTO seat_events (kind, train_nr, departure, seat_key, observed_at) VALUES (?, ?, ?, ?, ?)",
-                [
-                    (
-                        event.kind.value,
-                        event.train_nr,
-                        event.departure.isoformat(),
-                        event.seat_key,
-                        event.observed_at.isoformat(),
-                    )
-                    for event in events
-                ],
-            )
+            for event in events:
+                self._insert_event_once(event)
+
+    def _insert_event_once(self, event: SeatEvent) -> None:
+        """The same train is often part of several watched connections; record each seat change only once."""
+        values = (event.kind.value, event.train_nr, event.departure.isoformat(), event.seat_key)
+        recent = (event.observed_at - DUPLICATE_EVENT_WINDOW).isoformat()
+        self._connection.execute(
+            "INSERT INTO seat_events (kind, train_nr, departure, seat_key, observed_at) "
+            "SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM seat_events "
+            "WHERE kind = ? AND train_nr = ? AND departure = ? AND seat_key = ? AND observed_at >= ?)",
+            (*values, event.observed_at.isoformat(), *values, recent),
+        )
 
     def delete_snapshots_departed_before(self, moment: datetime) -> None:
         # ISO timestamps compare as text; around DST changes this is off by an hour at most, fine for cleanup.
         with self._connection:
             self._connection.execute("DELETE FROM seat_snapshots WHERE departure < ?", (moment.isoformat(),))
+
+    def delete_events_observed_before(self, moment: datetime) -> None:
+        with self._connection:
+            self._connection.execute("DELETE FROM seat_events WHERE observed_at < ?", (moment.isoformat(),))
 
     def list_events(self) -> list[SeatEvent]:
         rows = self._connection.execute(

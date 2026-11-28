@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 
 from pkp_ticket_hunter.hunter import is_hot_period
@@ -74,3 +75,28 @@ def test_station_search_handles_missing_diacritics_and_prefixes():
     assert index.search("krak gl") == [KRAKOW]
     assert index.search("krak")[0] == KRAKOW  # more popular first
     assert index.search("xyz") == []
+
+
+def test_watch_repository_round_trip_and_state_cascade(tmp_path):
+    from pkp_ticket_hunter.storage import WatchRepository
+
+    repository = WatchRepository(tmp_path / "watches.sqlite3")
+    saved = repository.add(make_watch(passengers=2))
+    assert repository.get(saved.id) == saved
+    assert repository.list_for_chat(1) == [saved]
+    assert repository.list_for_chat(2) == []
+
+    repository.set_available_keys(saved.id, {"a", "b"})
+    assert repository.get_available_keys(saved.id) == {"a", "b"}
+    repository.delete(saved.id)
+    assert repository.get(saved.id) is None
+    assert repository.get_available_keys(saved.id) == set()
+    repository.close()
+
+
+def test_departure_after_midnight_matches_window_crossing_midnight():
+    watch = make_watch(departure_from=time(22), departure_to=time(2))
+    late = make_connection(23)
+    after_midnight = replace(late, departure=datetime(2026, 11, 30, 0, 36, tzinfo=POLAND_TZ))
+    assert watch.matches(late)
+    assert watch.matches(after_midnight)

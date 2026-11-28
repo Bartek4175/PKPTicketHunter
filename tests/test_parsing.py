@@ -48,3 +48,21 @@ def test_parse_travel_date_rejects_past_explicit_year():
 @pytest.mark.parametrize(("text", "minutes"), [("5", 300), ("5.5", 330), ("5,5h", 330), ("5:15", 315)])
 def test_parse_hours(text, minutes):
     assert parse_hours(text) == minutes
+
+
+@pytest.mark.parametrize("text", ["30.02", "31.04.2027", "2027-13-01"])
+def test_parse_travel_date_rejects_impossible_days_in_polish(text):
+    with pytest.raises(ValueError, match="nie istnieje"):
+        parse_travel_date(text, TODAY)
+
+
+@pytest.mark.parametrize("text", ["inf", "nan", "-5", "0", "99", "abc", "5:75x"])
+def test_parse_hours_rejects_garbage(text):
+    with pytest.raises(ValueError):
+        parse_hours(text)
+
+
+def test_error_messages_never_echo_user_input():
+    with pytest.raises(ValueError) as error:
+        parse_time_window("<b>evil</b>")
+    assert "evil" not in str(error.value)

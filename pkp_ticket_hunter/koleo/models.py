@@ -197,10 +197,6 @@ class Seat:
         return self.carriage_nr, self.seat_nr[:-1]
 
     @property
-    def is_open_to_everyone(self) -> bool:
-        return self.state is SeatState.FREE and self.special_zone is None
-
-    @property
     def label(self) -> str:
         """'73 (środek)', '21 (korytarz, dla podróżnych z dzieckiem)'."""
         details = [part.label for part in (self.placement, self.special_zone) if part]

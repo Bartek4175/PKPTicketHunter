@@ -5,16 +5,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import date, datetime
 from html import escape
-from typing import TYPE_CHECKING
 
-from pkp_ticket_hunter.availability import SeatOffer, describe_seats
+from pkp_ticket_hunter.availability import ConnectionStatus, SeatOffer, describe_seats
 from pkp_ticket_hunter.history import HOURS_BEFORE_DEPARTURE_BUCKETS, ReleaseStatistics
 from pkp_ticket_hunter.koleo.brands import brand_label
 from pkp_ticket_hunter.koleo.models import Connection, TrainLeg
 from pkp_ticket_hunter.watches import SeatingPreference, Watch
-
-if TYPE_CHECKING:
-    from pkp_ticket_hunter.hunter import ConnectionStatus
 
 WEEKDAYS = ("pn", "wt", "śr", "czw", "pt", "sob", "nd")
 SEATING_LABELS = {
@@ -34,10 +30,19 @@ def format_duration(minutes: int) -> str:
     return f"{hours}h {rest:02d}m" if hours else f"{rest}m"
 
 
+def polish_plural(count: int, one: str, few: str, many: str) -> str:
+    """Polish noun form for a count: 1 przesiadka, 2 przesiadki, 5 przesiadek, 22 przesiadki."""
+    if count == 1:
+        return one
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return few
+    return many
+
+
 def format_changes(changes: int) -> str:
     if changes == 0:
         return "bezpośredni"
-    return "1 przesiadka" if changes == 1 else f"{changes} przesiadki"
+    return f"{changes} {polish_plural(changes, 'przesiadka', 'przesiadki', 'przesiadek')}"
 
 
 def leg_name(leg: TrainLeg) -> str:
@@ -72,7 +77,7 @@ def describe_watch(watch: Watch) -> str:
     if watch.max_travel_minutes:
         filters.append(f"max {format_duration(watch.max_travel_minutes)} jazdy")
     if watch.max_changes is not None:
-        filters.append("tylko bezpośrednie" if watch.max_changes == 0 else f"max {watch.max_changes} przesiadki")
+        filters.append("tylko bezpośrednie" if watch.max_changes == 0 else f"max {format_changes(watch.max_changes)}")
     filters.append(f"klasa {watch.travel_class}" if watch.travel_class else "dowolna klasa")
     lines.append("⚙️ " + ", ".join(filters))
     people = f"👥 {watch.passengers} os."
@@ -98,8 +103,9 @@ def connection_line(connection: Connection) -> str:
 def offer_line(offer: SeatOffer) -> str:
     if not offer.needs_reservation:
         return f"   • {offer.train_nr}: bez rezerwacji miejsc"
+    free = offer.free_seat_count
     return (
-        f"   • {offer.train_nr} kl. {offer.travel_class}: {offer.free_seat_count} wolnych, "
+        f"   • {offer.train_nr} kl. {offer.travel_class}: {free} {polish_plural(free, 'wolne', 'wolne', 'wolnych')}, "
         f"np. {describe_seats(offer.suggested_seats)}"
     )
 
@@ -118,8 +124,10 @@ def status_report(watch: Watch, statuses: Sequence[ConnectionStatus]) -> str:
     parts = [f"<b>Obserwacja #{watch.id}</b>", describe_watch(watch), ""]
     if not statuses:
         parts.append("Brak połączeń pasujących do filtrów.")
+    if any(status.check_failed for status in statuses):
+        parts.append("⚠️ = nie udało się sprawdzić w Koleo, spróbuję ponownie.\n")
     for status in statuses:
-        icon = "✅" if status.is_available else "❌"
+        icon = "⚠️" if status.check_failed else "✅" if status.is_available else "❌"
         parts.append(f"{icon} {connection_line(status.connection)}")
         parts.extend(offer_line(offer) for offer in status.offers or ())
         if status.is_available:

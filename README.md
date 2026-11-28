@@ -47,9 +47,15 @@ Rezerwację miejsc sprawdzamy dla pociągów PKP Intercity (EIP, EIC, IC, TLK).
 Pociągi regionalne nie mają obowiązkowej rezerwacji, więc odcinki nimi zawsze
 traktujemy jako dostępne.
 
-> ⚠️ API Koleo jest nieoficjalne i może się zmienić bez ostrzeżenia. Projekt nie jest
-> powiązany z Koleo ani PKP Intercity. Domyślnie bot sprawdza miejsca co 3 minuty
-> i robi przerwy między zapytaniami. Nie zmniejszaj tych wartości bez potrzeby.
+> ⚠️ **Przeczytaj, zanim uruchomisz.**
+> [Regulamin serwisu Koleo](https://koleo.pl/terms-of-use) (pkt 1.6) zabrania zautomatyzowanego
+> dostępu do serwisu, w tym używania botów i skryptów. Za naruszenie regulaminu Koleo może
+> rozwiązać umowę ze skutkiem natychmiastowym (pkt 7.3), czyli zablokować konto. Regulamin
+> dopuszcza też tylko jedno konto na osobę (pkt 3.7). Używasz tego projektu na własne ryzyko.
+>
+> API Koleo jest nieoficjalne i może się zmienić bez ostrzeżenia. Projekt nie jest powiązany
+> z Koleo ani PKP Intercity. Domyślnie bot sprawdza miejsca co 3 minuty i robi przerwy między
+> zapytaniami. Nie zmniejszaj tych wartości.
 
 ## Szybki start
 
@@ -73,8 +79,9 @@ Uzupełnij `.env`:
 | `TELEGRAM_CHAT_ID` | twoje chat ID; kilka osób oddziel przecinkami |
 | `KOLEO_EMAIL`, `KOLEO_PASSWORD` | dane konta Koleo |
 | `CHECK_INTERVAL_SECONDS` | co ile sekund sprawdzać (domyślnie 180, min. 60) |
-| `HOT_CHECK_INTERVAL_SECONDS` | jak często w gorących okresach (domyślnie 60) |
-| `DATA_DIR` | katalog na bazę i cache (domyślnie `data/`) |
+| `HOT_CHECK_INTERVAL_SECONDS` | jak często w gorących okresach (domyślnie 60, min. 30) |
+| `DATA_DIR` | katalog na bazę, cache i token Koleo (domyślnie `data/`) |
+| `LOG_LEVEL` | `DEBUG`, `INFO` (domyślnie), `WARNING` albo `ERROR` |
 
 Bot odpowiada tylko na czaty z `TELEGRAM_CHAT_ID`, więc nikt obcy nie użyje go
 na twoim koncie Koleo.
@@ -102,6 +109,13 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
+Dane (baza, historia, token) trzymane są w wolumenie Dockera `hunter-data`, więc przetrwają
+aktualizację obrazu:
+
+```bash
+git pull && docker compose up -d --build
+```
+
 ### 3c. VPS bez Dockera (systemd)
 
 ```bash
@@ -123,8 +137,8 @@ journalctl -u pkp-ticket-hunter -f
 | `/nowy` | kreator nowej obserwacji |
 | `/lista` | twoje obserwacje z przyciskami "Sprawdź teraz" i "Usuń" |
 | `/statystyki` | kiedy zwalniają się miejsca (z zebranej historii) |
-| `/anuluj` | przerwanie kreatora |
-| `/pomoc` | pomoc |
+| `/anuluj` (`/cancel`) | przerwanie kreatora |
+| `/pomoc` (`/start`, `/help`) | pomoc |
 
 Nazwy stacji można wpisywać bez polskich znaków i skrótami, np. `krak gl` znajdzie Kraków Główny.
 
@@ -138,7 +152,7 @@ pkp_ticket_hunter/
   hunter.py        pętla w tle: sprawdzanie obserwacji i powiadomienia
   availability.py  dobór miejsc dla grupy (razem / jeden wagon / osobno)
   watches.py       model obserwacji i filtry połączeń
-  storage.py       SQLite: obserwacje i ostatni znany stan
+  storage.py       SQLite: obserwacje, ostatni znany stan i historia miejsc
   stations.py      wyszukiwarka stacji odporna na brak polskich znaków
   parsing.py       parsowanie dat i godzin wpisanych przez użytkownika
   formatting.py    treść wiadomości

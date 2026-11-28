@@ -3,5 +3,9 @@ services:
     build: .
     env_file: .env
     volumes:
-      - ./data:/data
+      # Named volume: Docker creates it with the right owner for the non-root user in the image.
+      - hunter-data:/data
     restart: unless-stopped
+
+volumes:
+  hunter-data:
