@@ -25,12 +25,13 @@ from telegram.warnings import PTBUserWarning
 
 from pkp_ticket_hunter import formatting
 from pkp_ticket_hunter.config import Settings
+from pkp_ticket_hunter.history import summarize
 from pkp_ticket_hunter.hunter import Hunter
 from pkp_ticket_hunter.koleo.client import KoleoClient, KoleoError
-from pkp_ticket_hunter.koleo.models import Connection, Station
+from pkp_ticket_hunter.koleo.models import Connection, SpecialZone, Station
 from pkp_ticket_hunter.parsing import parse_hours, parse_time_window, parse_travel_date
 from pkp_ticket_hunter.stations import StationIndex
-from pkp_ticket_hunter.storage import WatchRepository
+from pkp_ticket_hunter.storage import SeatHistoryRepository, WatchRepository
 from pkp_ticket_hunter.watches import POLAND_TZ, SeatingPreference, Watch
 
 logger = logging.getLogger(__name__)
@@ -58,6 +59,13 @@ SEATING_PRESETS = (
     ("W jednym wagonie", SeatingPreference.SAME_CARRIAGE),
     ("Mogą być osobno", SeatingPreference.ANY),
 )
+SPECIAL_ZONE_PRESETS = (
+    ("👶 Z dzieckiem do 6 lat / w ciąży", SpecialZone.CHILD),
+    ("♿ Osoba z niepełnosprawnością (nie na wózku)", SpecialZone.REDUCED_MOBILITY),
+    ("🦽 Osoba na wózku", SpecialZone.WHEELCHAIR),
+    ("🤝 Opiekun osoby na wózku", SpecialZone.WHEELCHAIR_GUARDIAN),
+    ("🚲 Z rowerem (potrzebny bilet na rower)", SpecialZone.BIKE),
+)
 
 HELP_TEXT = (
     "🚆 <b>PKP Ticket Hunter</b>\n"
@@ -65,6 +73,7 @@ HELP_TEXT = (
     "(zwroty, dostawione wagony, pule zwalniane 48h/24h przed odjazdem).\n\n"
     "/nowy - nowa obserwacja (kreator)\n"
     "/lista - twoje obserwacje\n"
+    "/statystyki - kiedy zwalniają się miejsca (z historii obserwacji)\n"
     "/anuluj - przerwij kreator"
 )
 
@@ -78,6 +87,7 @@ class Step(IntEnum):
     MAX_CHANGES = auto()
     PASSENGERS = auto()
     SEATING = auto()
+    SPECIAL_ZONES = auto()
     TRAVEL_CLASS = auto()
     TRAINS = auto()
 
@@ -265,7 +275,7 @@ async def passengers_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     _draft(context)["passengers"] = passengers
     if passengers == 1:
         _draft(context)["seating"] = SeatingPreference.ANY
-        return await _ask_travel_class(update)
+        return await _ask_special_zones(update, context)
     buttons = [(label, f"seating:{value.value}") for label, value in SEATING_PRESETS]
     await _send(update, "💺 <b>Jak usiąść?</b>", _keyboard([[button] for button in buttons]))
     return Step.SEATING
@@ -275,6 +285,40 @@ async def seating_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     seating = SeatingPreference(update.callback_query.data.split(":", 1)[1])
     await _answer_choice(update, _label_for(SEATING_PRESETS, seating))
     _draft(context)["seating"] = seating
+    return await _ask_special_zones(update, context)
+
+
+def _special_zones_keyboard(selected: set[SpecialZone]) -> InlineKeyboardMarkup:
+    rows = [
+        [(f"✅ {label}" if zone in selected else label, f"zone:{zone.value}")] for label, zone in SPECIAL_ZONE_PRESETS
+    ]
+    rows.append([("➡️ Dalej" if selected else "➡️ Nie, tylko zwykłe miejsca", "zone:done")])
+    return _keyboard(rows)
+
+
+async def _ask_special_zones(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Step:
+    _draft(context)["special_zones"] = set()
+    await _send(
+        update,
+        "🎟 <b>Czy możecie siedzieć na miejscach specjalnych?</b>\n"
+        "Zaznacz tylko te, do których masz prawo - konduktor może to sprawdzić.",
+        _special_zones_keyboard(set()),
+    )
+    return Step.SPECIAL_ZONES
+
+
+async def special_zone_toggled(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Step:
+    query = update.callback_query
+    await query.answer()
+    selected: set[SpecialZone] = _draft(context)["special_zones"]
+    selected.symmetric_difference_update({SpecialZone(query.data.split(":", 1)[1])})
+    await query.edit_message_reply_markup(_special_zones_keyboard(selected))
+    return Step.SPECIAL_ZONES
+
+
+async def special_zones_confirmed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Step:
+    selected: set[SpecialZone] = _draft(context)["special_zones"]
+    await _answer_choice(update, ", ".join(zone.label for zone in selected) if selected else "tylko zwykłe miejsca")
     return await _ask_travel_class(update)
 
 
@@ -297,6 +341,7 @@ def _draft_watch(update: Update, draft: dict[str, Any], train_numbers: list[tupl
         travel_class=draft["travel_class"],
         max_travel_minutes=draft["max_travel_minutes"],
         max_changes=draft["max_changes"],
+        special_zones=frozenset(draft["special_zones"]),
         train_numbers=tuple(train_numbers or ()),
     )
 
@@ -397,6 +442,11 @@ async def list_watches(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await _send(update, f"<b>#{watch.id}</b> {formatting.describe_watch(watch)}", keyboard)
 
 
+async def show_statistics(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    history: SeatHistoryRepository = context.bot_data["history"]
+    await _send(update, formatting.release_statistics(summarize(history.list_events())))
+
+
 def _owned_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Watch | None:
     watch_id = int(update.callback_query.data.split(":", 1)[1])
     watch = _repository(context).get(watch_id)
@@ -451,6 +501,7 @@ async def reject_stranger(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 def build_application(settings: Settings) -> Application:
     koleo = KoleoClient(settings.koleo_email, settings.koleo_password, settings.data_dir)
     repository = WatchRepository(settings.database_path)
+    history = SeatHistoryRepository(settings.database_path)
 
     async def on_startup(application: Application) -> None:
         await koleo.verify_login()
@@ -463,10 +514,11 @@ def build_application(settings: Settings) -> Application:
                     chat_id, chunk, parse_mode=ParseMode.HTML, disable_web_page_preview=True
                 )
 
-        hunter = Hunter(koleo, repository, notify, settings)
+        hunter = Hunter(koleo, repository, history, notify, settings)
         application.bot_data.update(
             hunter=hunter,
             repository=repository,
+            history=history,
             station_index=StationIndex(stations),
             hunter_task=asyncio.create_task(hunter.run_forever()),
         )
@@ -477,6 +529,7 @@ def build_application(settings: Settings) -> Application:
             hunter_task.cancel()
         await koleo.close()
         repository.close()
+        history.close()
 
     application = (
         ApplicationBuilder().token(settings.telegram_token).post_init(on_startup).post_shutdown(on_shutdown).build()
@@ -515,6 +568,10 @@ def _register_handlers(application: Application, allowed_chat_ids: frozenset[int
             Step.MAX_CHANGES: [on_button(max_changes_chosen, "changes")],
             Step.PASSENGERS: [on_button(passengers_chosen, "passengers")],
             Step.SEATING: [on_button(seating_chosen, "seating")],
+            Step.SPECIAL_ZONES: [
+                CallbackQueryHandler(special_zones_confirmed, pattern="^zone:done$"),
+                on_button(special_zone_toggled, "zone"),
+            ],
             Step.TRAVEL_CLASS: [on_button(travel_class_chosen, "class")],
             Step.TRAINS: [
                 CallbackQueryHandler(trains_confirmed, pattern="^train:done$"),
@@ -528,6 +585,7 @@ def _register_handlers(application: Application, allowed_chat_ids: frozenset[int
     application.add_handler(wizard)
     application.add_handler(CommandHandler(["start", "pomoc", "help"], show_help, filters=allowed))
     application.add_handler(CommandHandler("lista", list_watches, filters=allowed))
+    application.add_handler(CommandHandler("statystyki", show_statistics, filters=allowed))
     application.add_handler(on_button(check_watch_now, "check"))
     application.add_handler(on_button(delete_watch, "delete"))
     application.add_handler(MessageHandler(~allowed, reject_stranger))

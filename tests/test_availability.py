@@ -1,10 +1,10 @@
 from pkp_ticket_hunter.availability import are_facing, are_side_by_side, describe_seats, pick_seats
-from pkp_ticket_hunter.koleo.models import CarriageLayout, Seat, SeatMap, SeatState
+from pkp_ticket_hunter.koleo.models import CarriageLayout, Seat, SeatMap, SeatState, SpecialZone
 from pkp_ticket_hunter.watches import SeatingPreference
 
 
-def seat(carriage: str, number: str, state: SeatState = SeatState.FREE, special: int | None = None) -> Seat:
-    return Seat(carriage_nr=carriage, seat_nr=number, state=state, special_compartment_type_id=special)
+def seat(carriage: str, number: str, state: SeatState = SeatState.FREE) -> Seat:
+    return Seat(carriage_nr=carriage, seat_nr=number, state=state)
 
 
 def test_any_preference_takes_scattered_seats():
@@ -39,7 +39,7 @@ def plan_seats(plan: dict[str, tuple[int, int]], free_numbers: list[str]) -> lis
     layout = CarriageLayout.from_api(
         {"id": 1, "seats": [{"nr": int(nr), "x": x, "y": y} for nr, (x, y) in plan.items()]}
     )
-    seat_map = SeatMap(seats=tuple(seat("15", nr) for nr in free_numbers), bookable_special_type_ids=frozenset())
+    seat_map = SeatMap(seats=tuple(seat("15", nr) for nr in free_numbers))
     return list(seat_map.with_layouts({"15": layout}).seats)
 
 
@@ -86,18 +86,33 @@ def test_same_carriage_allows_different_compartments():
 def test_seat_map_skips_taken_and_special_seats_but_keeps_quiet_zone():
     seat_map = SeatMap.from_api(
         {
-            "special_compartment_types": [{"id": 3, "icon": "quiet"}, {"id": 7, "icon": "wheelchair"}],
+            "special_compartment_types": [
+                {"id": 3, "icon": "quiet"},
+                {"id": 7, "icon": "wheelchair"},
+                {"id": 16, "icon": "child"},
+                {"id": 99, "icon": "something_new"},
+            ],
             "seats": [
                 {"carriage_nr": "8", "seat_nr": "11", "state": "FREE", "special_compartment_type_id": 0},
                 {"carriage_nr": "8", "seat_nr": "12", "state": "RESERVED", "special_compartment_type_id": 0},
                 {"carriage_nr": "8", "seat_nr": "13", "state": "BLOCKED", "special_compartment_type_id": 0},
                 {"carriage_nr": "8", "seat_nr": "14", "state": "FREE", "special_compartment_type_id": 3},
                 {"carriage_nr": "8", "seat_nr": "15", "state": "FREE", "special_compartment_type_id": 7},
+                {"carriage_nr": "8", "seat_nr": "16", "state": "FREE", "special_compartment_type_id": 16},
+                {"carriage_nr": "8", "seat_nr": "17", "state": "FREE", "special_compartment_type_id": 99},
+                {"carriage_nr": "8", "seat_nr": "18", "state": "FREE", "special_compartment_type_id": 42},
             ],
         }
     )
     assert [s.seat_nr for s in seat_map.free_seats()] == ["11", "14"]
-    assert [s.seat_nr for s in seat_map.free_seats(include_special=True)] == ["11", "14", "15"]
+    assert [s.seat_nr for s in seat_map.free_seats(frozenset({SpecialZone.CHILD}))] == ["11", "14", "16"]
+    # Unknown zones (new icon, or a type missing from the legend) are never offered.
+    assert {s.special_zone for s in seat_map.seats if s.seat_nr in ("17", "18")} == {SpecialZone.OTHER}
+
+
+def test_special_seat_label_mentions_the_zone():
+    special = Seat("13", "21", SeatState.FREE, special_zone=SpecialZone.CHILD)
+    assert special.label == "21 (dla podróżnych z dzieckiem)"
 
 
 def test_describe_seats_shows_placement():

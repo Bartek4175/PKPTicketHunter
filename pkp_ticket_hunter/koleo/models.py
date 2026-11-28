@@ -14,6 +14,40 @@ class SeatState(StrEnum):
     BLOCKED = "BLOCKED"
 
 
+class SpecialZone(StrEnum):
+    """Seats reserved for entitled passengers. Values are Koleo's icon names."""
+
+    CHILD = "child"
+    REDUCED_MOBILITY = "person_with_reduced_mobility"
+    WHEELCHAIR = "wheelchair"
+    WHEELCHAIR_GUARDIAN = "guardian"
+    BIKE = "bike"
+    OTHER = "other"  # any zone we do not know yet - never offered
+
+    @property
+    def label(self) -> str:
+        return _SPECIAL_ZONE_LABELS[self]
+
+    @classmethod
+    def from_icon(cls, icon: str | None) -> SpecialZone | None:
+        if icon == "quiet":  # the quiet zone is open to everyone
+            return None
+        try:
+            return cls(icon)
+        except ValueError:
+            return cls.OTHER
+
+
+_SPECIAL_ZONE_LABELS = {
+    SpecialZone.CHILD: "dla podróżnych z dzieckiem",
+    SpecialZone.REDUCED_MOBILITY: "dla osoby z niepełnosprawnością",
+    SpecialZone.WHEELCHAIR: "dla osoby na wózku",
+    SpecialZone.WHEELCHAIR_GUARDIAN: "dla opiekuna osoby na wózku",
+    SpecialZone.BIKE: "z rowerem",
+    SpecialZone.OTHER: "miejsce specjalne",
+}
+
+
 class SeatPlacement(IntEnum):
     WINDOW = 1
     AISLE = 2
@@ -149,9 +183,13 @@ class Seat:
     carriage_nr: str
     seat_nr: str
     state: SeatState
-    special_compartment_type_id: int | None
+    special_zone: SpecialZone | None = None  # None = ordinary seat anyone can book
     placement: SeatPlacement | None = None
     position: SeatPosition | None = None  # None when the carriage plan is unknown
+
+    @property
+    def key(self) -> str:
+        return f"{self.carriage_nr}/{self.seat_nr}"
 
     @property
     def group_key(self) -> tuple[str, str]:
@@ -159,35 +197,37 @@ class Seat:
         return self.carriage_nr, self.seat_nr[:-1]
 
     @property
+    def is_open_to_everyone(self) -> bool:
+        return self.state is SeatState.FREE and self.special_zone is None
+
+    @property
     def label(self) -> str:
-        """'73 (środek)' - the seat number with its placement when Koleo reports one."""
-        return f"{self.seat_nr} ({self.placement.label})" if self.placement else self.seat_nr
+        """'73 (środek)', '21 (korytarz, dla podróżnych z dzieckiem)'."""
+        details = [part.label for part in (self.placement, self.special_zone) if part]
+        return f"{self.seat_nr} ({', '.join(details)})" if details else self.seat_nr
 
 
 @dataclass(frozen=True)
 class SeatMap:
     seats: tuple[Seat, ...]
-    # Special compartment type ids that ordinary passengers may book (e.g. the quiet zone).
-    bookable_special_type_ids: frozenset[int]
 
     @classmethod
     def from_api(cls, payload: dict[str, Any]) -> SeatMap:
-        bookable_special_ids = frozenset(
-            special_type["id"]
+        zone_by_type_id = {
+            special_type["id"]: SpecialZone.from_icon(special_type.get("icon"))
             for special_type in payload.get("special_compartment_types", [])
-            if special_type.get("icon") == "quiet"
-        )
+        }
         seats = tuple(
             Seat(
                 carriage_nr=str(seat["carriage_nr"]),
                 seat_nr=str(seat["seat_nr"]),
                 state=SeatState(seat["state"]),
-                special_compartment_type_id=seat.get("special_compartment_type_id") or None,
+                special_zone=_special_zone(seat.get("special_compartment_type_id"), zone_by_type_id),
                 placement=SeatPlacement.from_api(seat.get("placement_id")),
             )
             for seat in payload.get("seats", [])
         )
-        return cls(seats=seats, bookable_special_type_ids=bookable_special_ids)
+        return cls(seats=seats)
 
     def with_layouts(self, layouts_by_carriage: dict[str, CarriageLayout]) -> SeatMap:
         """Attach plan positions to the seats of carriages whose layout is known."""
@@ -199,14 +239,17 @@ class SeatMap:
 
         return replace(self, seats=tuple(locate(seat) for seat in self.seats))
 
-    def free_seats(self, include_special: bool = False) -> list[Seat]:
+    def free_seats(self, allowed_zones: frozenset[SpecialZone] = frozenset()) -> list[Seat]:
+        """Free seats an ordinary passenger may book, plus special ones the passenger is entitled to."""
         return [
             seat
             for seat in self.seats
-            if seat.state is SeatState.FREE
-            and (
-                include_special
-                or seat.special_compartment_type_id is None
-                or seat.special_compartment_type_id in self.bookable_special_type_ids
-            )
+            if seat.state is SeatState.FREE and (seat.special_zone is None or seat.special_zone in allowed_zones)
         ]
+
+
+def _special_zone(type_id: int | None, zone_by_type_id: dict[int, SpecialZone | None]) -> SpecialZone | None:
+    if not type_id:
+        return None
+    # A type missing from the response's legend is treated as restricted, never as an ordinary seat.
+    return zone_by_type_id.get(type_id, SpecialZone.OTHER)

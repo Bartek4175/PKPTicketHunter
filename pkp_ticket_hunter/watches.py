@@ -8,7 +8,7 @@ from enum import StrEnum
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from pkp_ticket_hunter.koleo.models import Connection, Station
+from pkp_ticket_hunter.koleo.models import Connection, SpecialZone, Station
 
 POLAND_TZ = ZoneInfo("Europe/Warsaw")
 
@@ -33,6 +33,8 @@ class Watch:
     travel_class: int | None = 2  # None = any class
     max_travel_minutes: int | None = None
     max_changes: int | None = None
+    # Special seats the passengers are entitled to (e.g. travelling with a small child).
+    special_zones: frozenset[SpecialZone] = frozenset()
     # Empty = every connection matching the filters above.
     train_numbers: tuple[tuple[int, ...], ...] = field(default_factory=tuple)
     id: int | None = None
@@ -71,6 +73,7 @@ class Watch:
         data["departure_from"] = self.departure_from.strftime("%H:%M")
         data["departure_to"] = self.departure_to.strftime("%H:%M")
         data["seating"] = self.seating.value
+        data["special_zones"] = sorted(zone.value for zone in self.special_zones)
         return data
 
     @classmethod
@@ -88,5 +91,6 @@ class Watch:
             travel_class=data["travel_class"],
             max_travel_minutes=data["max_travel_minutes"],
             max_changes=data["max_changes"],
+            special_zones=frozenset(SpecialZone(zone) for zone in data.get("special_zones", [])),
             train_numbers=tuple(tuple(numbers) for numbers in data.get("train_numbers", [])),
         )

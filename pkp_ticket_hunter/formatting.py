@@ -8,6 +8,7 @@ from html import escape
 from typing import TYPE_CHECKING
 
 from pkp_ticket_hunter.availability import SeatOffer, describe_seats
+from pkp_ticket_hunter.history import HOURS_BEFORE_DEPARTURE_BUCKETS, ReleaseStatistics
 from pkp_ticket_hunter.koleo.brands import brand_label
 from pkp_ticket_hunter.koleo.models import Connection, TrainLeg
 from pkp_ticket_hunter.watches import SeatingPreference, Watch
@@ -44,9 +45,21 @@ def leg_name(leg: TrainLeg) -> str:
     return escape(f"{label} {leg.full_name}" if label else leg.full_name)
 
 
+def koleo_purchase_url(connection: Connection) -> str:
+    """Koleo's ticket options page for exactly this connection - the first step of buying."""
+    return f"https://koleo.pl/traveloptions/{connection.id}"
+
+
 def koleo_search_url(watch: Watch, departure: datetime) -> str:
     return (
         f"https://koleo.pl/rozklad-pkp/{watch.origin.slug}/{watch.destination.slug}/{departure:%d-%m-%Y_%H:%M}/all/all"
+    )
+
+
+def purchase_links(watch: Watch, connection: Connection) -> str:
+    return (
+        f'   👉 <a href="{koleo_purchase_url(connection)}">Kup w Koleo</a>'
+        f' · <a href="{koleo_search_url(watch, connection.departure)}">rozkład</a>'
     )
 
 
@@ -66,6 +79,8 @@ def describe_watch(watch: Watch) -> str:
     if watch.passengers > 1:
         people += f", {SEATING_LABELS[watch.seating]}"
     lines.append(people)
+    if watch.special_zones:
+        lines.append("🎟 także miejsca: " + ", ".join(sorted(zone.label for zone in watch.special_zones)))
     if watch.train_numbers:
         trains = ", ".join("+".join(map(str, numbers)) for numbers in watch.train_numbers)
         lines.append(f"🚆 tylko pociągi: {trains}")
@@ -92,10 +107,9 @@ def offer_line(offer: SeatOffer) -> str:
 def seats_found(watch: Watch, statuses: Sequence[ConnectionStatus]) -> str:
     parts = [f"🎉 <b>Zwolniły się miejsca!</b> (obserwacja #{watch.id})", describe_watch(watch), ""]
     for status in statuses:
-        url = koleo_search_url(watch, status.connection.departure)
         parts.append(connection_line(status.connection))
         parts.extend(offer_line(offer) for offer in status.offers or ())
-        parts.append(f'   <a href="{url}">Kup w Koleo</a>\n')
+        parts.append(purchase_links(watch, status.connection) + "\n")
     parts.append("Kupuj szybko - ktoś inny też może polować 😉")
     return "\n".join(parts)
 
@@ -108,8 +122,31 @@ def status_report(watch: Watch, statuses: Sequence[ConnectionStatus]) -> str:
         icon = "✅" if status.is_available else "❌"
         parts.append(f"{icon} {connection_line(status.connection)}")
         parts.extend(offer_line(offer) for offer in status.offers or ())
+        if status.is_available:
+            parts.append(purchase_links(watch, status.connection))
     return "\n".join(parts)
 
 
 def watch_expired(watch: Watch) -> str:
     return f"⌛ Obserwacja #{watch.id} wygasła (okno odjazdów minęło) i została usunięta.\n\n{describe_watch(watch)}"
+
+
+def release_statistics(stats: ReleaseStatistics) -> str:
+    if not stats.release_count:
+        return "📊 Brak danych o zwolnieniach.\nHistoria zbiera się sama podczas obserwacji - zajrzyj tu za kilka dni."
+    lines = [
+        "📊 <b>Kiedy zwalniają się miejsca</b>",
+        f"{stats.release_count} zwolnień w {stats.train_count} kursach pociągów\n",
+        "<b>Przed odjazdem:</b>",
+    ]
+    peak = max(stats.releases_by_bucket.values())
+    for _, label in HOURS_BEFORE_DEPARTURE_BUCKETS:
+        count = stats.releases_by_bucket.get(label, 0)
+        if count:
+            bar = "▇" * max(1, round(count / peak * 12))
+            lines.append(f"<code>{label:>9}</code> {bar} {count}")
+    lines.append("\n<b>Skąd:</b>")
+    lines.extend(f"• {kind.label}: {count}" for kind, count in stats.releases_by_kind.most_common())
+    if stats.median_minutes_free is not None:
+        lines.append(f"\n⏱ Zwolnione miejsce znika zwykle po <b>{stats.median_minutes_free:.0f} min</b>.")
+    return "\n".join(lines)

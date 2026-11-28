@@ -1,11 +1,13 @@
-"""SQLite persistence for watches and the last known availability (survives restarts)."""
+"""SQLite persistence: watches, their last known availability and the seat history (survives restarts)."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
+from pkp_ticket_hunter.history import SeatEvent, SeatEventKind, SeatSnapshot
 from pkp_ticket_hunter.watches import Watch
 
 _SCHEMA = """
@@ -67,3 +69,81 @@ class WatchRepository:
                 "ON CONFLICT(watch_id) DO UPDATE SET available_connection_keys = excluded.available_connection_keys",
                 (watch_id, json.dumps(sorted(keys))),
             )
+
+
+_HISTORY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS seat_snapshots (
+    snapshot_key TEXT PRIMARY KEY,
+    departure TEXT NOT NULL,
+    seats TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS seat_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    train_nr INTEGER NOT NULL,
+    departure TEXT NOT NULL,
+    seat_key TEXT NOT NULL,
+    observed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS seat_events_observed_at ON seat_events (observed_at);
+"""
+
+
+class SeatHistoryRepository:
+    """Last seat snapshot per train/class/route and the stream of detected seat events."""
+
+    def __init__(self, database_path: Path) -> None:
+        self._connection = sqlite3.connect(database_path)
+        self._connection.executescript(_HISTORY_SCHEMA)
+
+    def close(self) -> None:
+        self._connection.close()
+
+    def get_snapshot(self, snapshot_key: str) -> SeatSnapshot:
+        row = self._connection.execute(
+            "SELECT seats FROM seat_snapshots WHERE snapshot_key = ?", (snapshot_key,)
+        ).fetchone()
+        return {key: tuple(value) for key, value in json.loads(row[0]).items()} if row else {}
+
+    def save_observation(
+        self, snapshot_key: str, departure: datetime, snapshot: SeatSnapshot, events: list[SeatEvent]
+    ) -> None:
+        with self._connection:
+            self._connection.execute(
+                "INSERT INTO seat_snapshots (snapshot_key, departure, seats) VALUES (?, ?, ?) "
+                "ON CONFLICT(snapshot_key) DO UPDATE SET seats = excluded.seats",
+                (snapshot_key, departure.isoformat(), json.dumps(snapshot)),
+            )
+            self._connection.executemany(
+                "INSERT INTO seat_events (kind, train_nr, departure, seat_key, observed_at) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        event.kind.value,
+                        event.train_nr,
+                        event.departure.isoformat(),
+                        event.seat_key,
+                        event.observed_at.isoformat(),
+                    )
+                    for event in events
+                ],
+            )
+
+    def delete_snapshots_departed_before(self, moment: datetime) -> None:
+        # ISO timestamps compare as text; around DST changes this is off by an hour at most, fine for cleanup.
+        with self._connection:
+            self._connection.execute("DELETE FROM seat_snapshots WHERE departure < ?", (moment.isoformat(),))
+
+    def list_events(self) -> list[SeatEvent]:
+        rows = self._connection.execute(
+            "SELECT kind, train_nr, departure, seat_key, observed_at FROM seat_events ORDER BY observed_at, id"
+        ).fetchall()
+        return [
+            SeatEvent(
+                kind=SeatEventKind(kind),
+                train_nr=train_nr,
+                departure=datetime.fromisoformat(departure),
+                seat_key=seat_key,
+                observed_at=datetime.fromisoformat(observed_at),
+            )
+            for kind, train_nr, departure, seat_key, observed_at in rows
+        ]

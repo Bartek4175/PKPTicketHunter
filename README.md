@@ -24,7 +24,13 @@ Zamiast odświeżać Koleo co kwadrans, ustawiasz obserwację i czekasz na powia
   połączeń do zaznaczenia.
 - Sprawdza **rzeczywistą mapę miejsc** (wolne / zajęte / zablokowane), a nie tylko rozkład.
   Pomija miejsca specjalne (np. dla osób na wózku), dopóki przewoźnik nie zwolni ich do ogólnej puli.
-- W powiadomieniu podaje wagon i miejsca z położeniem (okno / korytarz / środek).
+- **Miejsca specjalne, jeśli masz do nich prawo**: z dzieckiem do 6 lat, dla osoby z niepełnosprawnością,
+  na wózku, dla opiekuna, z rowerem. Zaznaczasz w kreatorze i bot liczy je razem ze zwykłymi.
+- W powiadomieniu podaje wagon i miejsca z położeniem (okno / korytarz / środek) oraz link prosto
+  do wyboru biletu na to połączenie w Koleo.
+- **Historia zwolnień**: każda zmiana na mapie miejsc (zwrot, odblokowana pula, otwarta strefa specjalna,
+  dostawiony wagon, zajęcie) trafia do bazy. `/statystyki` pokazuje, ile godzin przed odjazdem
+  zwykle zwalniają się miejsca i jak szybko znikają.
 - Powiadamia **tylko o zmianie**: gdy połączenie przechodzi z "brak miejsc" na "są miejsca".
 - **Częstsze sprawdzanie w gorących okresach** (48 h, 24 h i ostatnie 3 h przed odjazdem).
 - Obserwacje wygasają same po minięciu okna odjazdów.
@@ -116,6 +122,7 @@ journalctl -u pkp-ticket-hunter -f
 |---|---|
 | `/nowy` | kreator nowej obserwacji |
 | `/lista` | twoje obserwacje z przyciskami "Sprawdź teraz" i "Usuń" |
+| `/statystyki` | kiedy zwalniają się miejsca (z zebranej historii) |
 | `/anuluj` | przerwanie kreatora |
 | `/pomoc` | pomoc |
 
@@ -135,6 +142,7 @@ pkp_ticket_hunter/
   stations.py      wyszukiwarka stacji odporna na brak polskich znaków
   parsing.py       parsowanie dat i godzin wpisanych przez użytkownika
   formatting.py    treść wiadomości
+  history.py       historia zmian na mapach miejsc i statystyki zwolnień
   koleo/           klient API Koleo, modele i mapowanie przewoźników
 tests/             testy jednostkowe (pytest)
 ```

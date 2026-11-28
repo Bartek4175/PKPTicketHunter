@@ -11,10 +11,11 @@ from datetime import datetime, timedelta
 from pkp_ticket_hunter import formatting
 from pkp_ticket_hunter.availability import SeatOffer, pick_seats
 from pkp_ticket_hunter.config import Settings
+from pkp_ticket_hunter.history import detect_events, snapshot_key, take_snapshot
 from pkp_ticket_hunter.koleo.brands import place_type_ids, requires_reservation
 from pkp_ticket_hunter.koleo.client import KoleoClient, KoleoError
-from pkp_ticket_hunter.koleo.models import Connection, TrainLeg
-from pkp_ticket_hunter.storage import WatchRepository
+from pkp_ticket_hunter.koleo.models import Connection, SeatMap, TrainLeg
+from pkp_ticket_hunter.storage import SeatHistoryRepository, WatchRepository
 from pkp_ticket_hunter.watches import POLAND_TZ, Watch
 
 logger = logging.getLogger(__name__)
@@ -52,9 +53,17 @@ def is_hot_period(departures: list[datetime], now: datetime) -> bool:
 
 
 class Hunter:
-    def __init__(self, koleo: KoleoClient, repository: WatchRepository, notify: Notifier, settings: Settings) -> None:
+    def __init__(
+        self,
+        koleo: KoleoClient,
+        repository: WatchRepository,
+        history: SeatHistoryRepository,
+        notify: Notifier,
+        settings: Settings,
+    ) -> None:
         self._koleo = koleo
         self._repository = repository
+        self._history = history
         self._notify = notify
         self._normal_interval = timedelta(seconds=settings.check_interval_seconds)
         self._hot_interval = timedelta(seconds=settings.hot_check_interval_seconds)
@@ -68,9 +77,6 @@ class Hunter:
             except Exception:  # keep the loop alive no matter what
                 logger.exception("Unexpected error in hunter loop")
             await asyncio.sleep(TICK_SECONDS)
-
-    def schedule_now(self, watch_id: int) -> None:
-        self._next_check_at[watch_id] = datetime.now(POLAND_TZ)
 
     # ------------------------------------------------------------------ checking
 
@@ -120,7 +126,8 @@ class Hunter:
             return SeatOffer(train_nr=leg.train_nr, travel_class=None, free_seat_count=0, suggested_seats=())
         for travel_class, place_type_id in place_type_ids(leg.brand_id, watch.travel_class):
             seat_map = await self._koleo.get_seat_map(connection.id, leg.train_nr, place_type_id)
-            free_seats = seat_map.free_seats()
+            self._record_history(connection, leg, place_type_id, seat_map)
+            free_seats = seat_map.free_seats(watch.special_zones)
             chosen = pick_seats(free_seats, watch.passengers, watch.seating)
             if chosen:
                 return SeatOffer(
@@ -131,10 +138,19 @@ class Hunter:
                 )
         return None
 
+    def _record_history(self, connection: Connection, leg: TrainLeg, place_type_id: int, seat_map: SeatMap) -> None:
+        key = snapshot_key(connection.key, leg.train_nr, place_type_id)
+        now = datetime.now(POLAND_TZ)
+        events = detect_events(self._history.get_snapshot(key), seat_map, leg.train_nr, leg.departure, now)
+        self._history.save_observation(key, leg.departure, take_snapshot(seat_map), events)
+        if events:
+            logger.debug("Train %s: %d seat event(s)", leg.train_nr, len(events))
+
     # ------------------------------------------------------------------ loop internals
 
     async def _tick(self) -> None:
         now = datetime.now(POLAND_TZ)
+        self._history.delete_snapshots_departed_before(now)
         for watch in self._repository.list_all():
             assert watch.id is not None
             if watch.is_expired(now):
